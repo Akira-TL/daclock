@@ -11,10 +11,11 @@
 2. **命名管道控制面线程**：
    - 监听 `\\.\pipe\daclock-control-v1`，将客户端 `ControlRequest` 转发给音频线程处理并同步回传 `ControlResponse`；
    - 捕获 `TransportError::Disconnected` 后立即通知音频线程执行 `on_client_disconnected()`，无缝回退至纯系统回环转发，并继续等待下一个客户端连接。
-3. **系统托盘主线程（`Shell_NotifyIconW`）**：
-   - 注册隐藏 Win32 消息窗口并挂载托盘图标与右键菜单（切换自动静音旁路/软限幅混音、专注免打扰模式、游戏直通模式与退出宿主），所有状态切换仅写原子槽位不阻塞音频线程。
+3. **纯 Win32 原生控制面板与系统托盘主线程（`Shell_NotifyIconW`）**：
+   - 使用 Windows 原生控件渲染轻量控制窗口（零第三方 GUI 依赖、零 GPU 上下文），支持物理 DAC / 虚拟声卡下拉选择与刷新、实时链路状态看板、运行模式切换、主/副流分贝增益滑块与闪避开关，以及一键打开 `VB-CABLE` 官方下载页引导；
+   - 配置自动持久化于 `%APPDATA%\DacLock\config.json`；点击窗口关闭最小化至托盘，单击/双击托盘图标重新呼出，右键托盘退出时自动释放独占并还原系统默认播放设备。
 
-## 默认播放设备托管与退出兜底
+## 防静音安全待机与退出兜底
 
-- 启动时当 `HostConfig::auto_route_default_device == true` 且检测到已签名虚拟声卡端点（默认匹配 `CABLE Input`）时，通过 `IPolicyConfig::SetDefaultEndpoint` 将默认播放设备切至虚拟声卡；
-- 进入**游戏直通模式**、托盘正常退出、`Ctrl+C`（`SetConsoleCtrlHandler`）或主线程发生 `panic`（`std::panic::set_hook`）时，均自动将默认播放设备恢复为启动前记录的物理 DAC 端点。
+- 启动时若未检测到可用虚拟声卡（默认匹配 `CABLE Input`），宿主自动进入**安全待机（`GamingBypass`）**，绝不锁死物理 DAC 导致系统失声，待用户在控制面板完成虚拟声卡安装并点击“应用并接管”后再启用独占与环回混音；
+- 当 `HostConfig::auto_route_default_device == true` 且已选定虚拟声卡时，接管后通过 `IPolicyConfig::SetDefaultEndpoint` 将默认播放设备切至虚拟声卡；进入**游戏直通模式**、托盘正常退出、`Ctrl+C` 或主线程发生 `panic` 时均自动恢复物理 DAC 为默认播放设备。

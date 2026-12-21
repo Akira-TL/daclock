@@ -257,6 +257,31 @@ impl WasapiAudioBackend {
     pub fn physical_device_id(&self) -> &str {
         &self.physical_device_id
     }
+
+    pub fn virtual_device_id(&self) -> Option<&str> {
+        self.virtual_device_id.as_deref()
+    }
+
+    pub fn reconfigure_devices(
+        &mut self,
+        physical_device_id: String,
+        virtual_device_id: Option<String>,
+    ) -> Result<(), BackendError> {
+        self.exclusive = None;
+        self.loopback = None;
+        let physical = get_device_by_id(&physical_device_id)?;
+        let supported_rates = probe_supported_rates(&physical);
+        if supported_rates.is_empty() {
+            return Err(BackendError::NoSupportedRates);
+        }
+        self.physical_device_id = physical_device_id;
+        self.virtual_device_id = virtual_device_id.clone();
+        self.supported_rates = supported_rates;
+        self.loopback = virtual_device_id
+            .as_deref()
+            .and_then(|id| open_loopback_stream(id).ok());
+        Ok(())
+    }
 }
 
 fn is_ieee_float_format(fmt: &WAVEFORMATEX) -> bool {

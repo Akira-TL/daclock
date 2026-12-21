@@ -145,6 +145,10 @@ impl<B: AudioBackend> DacLockEngine<B> {
         self.paused
     }
 
+    pub fn set_auto_route_default_device(&mut self, enabled: bool) {
+        self.config.auto_route_default_device = enabled;
+    }
+
     pub fn ducking_envelope(&self) -> f64 {
         self.mixer.ducking_envelope()
     }

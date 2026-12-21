@@ -1,11 +1,11 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use daclock_ipc::{
     BitDepth, ControlRequest, ControlResponse, DEFAULT_CONTROL_PIPE_NAME,
-    DEFAULT_RING_MAPPING_NAME, OperatingMode, StreamFormat, TransportError,
+    DEFAULT_RING_MAPPING_NAME, OperatingMode, SignalPathState, StreamFormat, TransportError,
     WindowsControlPipeServer, WindowsSharedRingHost,
 };
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
@@ -15,9 +15,7 @@ use crate::engine::DacLockEngine;
 use crate::host_config::HostConfig;
 use crate::host_service::handle_control_request;
 use crate::platform_win::policy_config;
-use crate::platform_win::tray::{
-    TRAY_MODE_AUTO, TRAY_MODE_FOCUS, TRAY_MODE_GAMING, TRAY_MODE_NONE, TraySignals, run_tray_loop,
-};
+use crate::platform_win::tray::{UiCommand, UiSnapshot, run_control_panel};
 use crate::platform_win::wasapi::{
     MmcssGuard, WasapiAudioBackend, default_render_endpoint_id, enumerate_render_endpoints,
 };
@@ -34,58 +32,77 @@ enum EngineCommand {
         request: ControlRequest,
         reply: mpsc::SyncSender<ControlResponse>,
     },
+    Ui(UiCommand),
     ClientDisconnected,
 }
 
 struct SelectedEndpoints {
     physical_id: String,
-    physical_name: String,
     virtual_id: Option<String>,
-    virtual_name: Option<String>,
 }
 
 fn select_endpoints(config: &HostConfig) -> Result<SelectedEndpoints, String> {
     let endpoints = enumerate_render_endpoints().map_err(|err| err.to_string())?;
     let default_id = default_render_endpoint_id().map_err(|err| err.to_string())?;
 
-    let virtual_ep = endpoints
-        .iter()
-        .find(|ep| {
-            ep.friendly_name
-                .to_lowercase()
-                .contains(&config.virtual_device_hint.to_lowercase())
+    let virtual_id = config
+        .virtual_device_id
+        .as_deref()
+        .and_then(|saved| {
+            endpoints
+                .iter()
+                .find(|ep| ep.id == saved)
+                .map(|ep| ep.id.clone())
         })
-        .map(|ep| (ep.id.clone(), ep.friendly_name.clone()));
+        .or_else(|| {
+            endpoints
+                .iter()
+                .find(|ep| {
+                    ep.friendly_name
+                        .to_lowercase()
+                        .contains(&config.virtual_device_hint.to_lowercase())
+                })
+                .map(|ep| ep.id.clone())
+        });
 
-    let virtual_id_ref = virtual_ep.as_ref().map(|(id, _)| id.as_str());
-    let physical_ep = if let Some(hint) = config.physical_device_hint.as_deref() {
-        endpoints
-            .iter()
-            .find(|ep| {
-                ep.friendly_name
-                    .to_lowercase()
-                    .contains(&hint.to_lowercase())
-            })
-            .map(|ep| (ep.id.clone(), ep.friendly_name.clone()))
-            .ok_or_else(|| format!("physical endpoint matching '{hint}' not found"))?
-    } else {
-        endpoints
-            .iter()
-            .find(|ep| Some(ep.id.as_str()) != virtual_id_ref && ep.id == default_id)
-            .or_else(|| {
+    let virtual_ref = virtual_id.as_deref();
+    let physical_id = config
+        .physical_device_id
+        .as_deref()
+        .and_then(|saved| {
+            endpoints
+                .iter()
+                .find(|ep| ep.id == saved)
+                .map(|ep| ep.id.clone())
+        })
+        .or_else(|| {
+            config.physical_device_hint.as_deref().and_then(|hint| {
                 endpoints
                     .iter()
-                    .find(|ep| Some(ep.id.as_str()) != virtual_id_ref)
+                    .find(|ep| {
+                        ep.friendly_name
+                            .to_lowercase()
+                            .contains(&hint.to_lowercase())
+                    })
+                    .map(|ep| ep.id.clone())
             })
-            .map(|ep| (ep.id.clone(), ep.friendly_name.clone()))
-            .ok_or_else(|| "no physical DAC render endpoint available".to_string())?
-    };
+        })
+        .or_else(|| {
+            endpoints
+                .iter()
+                .find(|ep| Some(ep.id.as_str()) != virtual_ref && ep.id == default_id)
+                .or_else(|| {
+                    endpoints
+                        .iter()
+                        .find(|ep| Some(ep.id.as_str()) != virtual_ref)
+                })
+                .map(|ep| ep.id.clone())
+        })
+        .ok_or_else(|| "未找到可用的物理 DAC 播放设备".to_string())?;
 
     Ok(SelectedEndpoints {
-        physical_id: physical_ep.0,
-        physical_name: physical_ep.1,
-        virtual_id: virtual_ep.as_ref().map(|(id, _)| id.clone()),
-        virtual_name: virtual_ep.map(|(_, name)| name),
+        physical_id,
+        virtual_id,
     })
 }
 
@@ -100,26 +117,34 @@ fn install_panic_restore_hook(physical_device_id: String, auto_route: bool) {
     }));
 }
 
-pub fn run_host(config: HostConfig) -> Result<(), String> {
+fn update_snapshot(
+    snapshot: &Arc<Mutex<UiSnapshot>>,
+    state: SignalPathState,
+    virtual_connected: bool,
+    note: Option<&str>,
+) {
+    if let Ok(mut guard) = snapshot.try_lock() {
+        guard.signal_path = state;
+        guard.virtual_connected = virtual_connected;
+        if let Some(msg) = note {
+            guard.status_note = msg.to_string();
+        }
+    }
+}
+
+pub fn run_host(mut config: HostConfig) -> Result<(), String> {
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
     }
     let selected = select_endpoints(&config)?;
-    let physical_id = selected.physical_id;
-    let virtual_id = selected.virtual_id;
-    println!("DacLock Audio Host starting...");
-    println!("  Physical DAC: {}", selected.physical_name);
-    match &selected.virtual_name {
-        Some(vname) => println!("  Virtual Loopback: {vname}"),
-        None => println!(
-            "  Virtual Loopback: not found (hint '{}'); running without system loopback",
-            config.virtual_device_hint
-        ),
-    }
-    println!(
-        "  Tray icon added to Windows notification area (right-click to switch mode or exit)."
+    let has_virtual = selected.virtual_id.is_some();
+    config.physical_device_id = Some(selected.physical_id.clone());
+    config.virtual_device_id = selected.virtual_id.clone();
+
+    install_panic_restore_hook(
+        selected.physical_id.clone(),
+        config.auto_route_default_device,
     );
-    install_panic_restore_hook(physical_id.clone(), config.auto_route_default_device);
 
     let initial_format = StreamFormat {
         sample_rate_hz: config.default_hardware_rate_hz,
@@ -134,16 +159,37 @@ pub fn run_host(config: HostConfig) -> Result<(), String> {
     .map_err(|err| err.to_string())?;
     let mut ring_consumer = ring_host.consumer().map_err(|err| err.to_string())?;
 
-    let signals = Arc::new(TraySignals::default());
+    let shutdown_requested = Arc::new(AtomicBool::new(false));
+    let initial_note = if has_virtual {
+        "已接管虚拟声卡与物理 DAC 独占输出，等待音频客户端接入。".to_string()
+    } else {
+        "未检测到虚拟声卡，已自动进入安全待机（未锁死 DAC），请点击下方按钮下载安装 VB-CABLE。"
+            .to_string()
+    };
+    let snapshot = Arc::new(Mutex::new(UiSnapshot {
+        signal_path: SignalPathState {
+            source_format: None,
+            hardware_sample_rate_hz: config.default_hardware_rate_hz,
+            integer_downsampled: false,
+            operating_mode: if has_virtual {
+                OperatingMode::SilentBypassBitPerfect
+            } else {
+                OperatingMode::GamingBypass
+            },
+            client_connected: false,
+            generation: 0,
+        },
+        virtual_connected: has_virtual,
+        status_note: initial_note,
+    }));
+
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
 
-    let pipe_signals = Arc::clone(&signals);
+    let pipe_shutdown = Arc::clone(&shutdown_requested);
     let pipe_tx = cmd_tx.clone();
     let _pipe_thread = thread::spawn(move || {
         let server = WindowsControlPipeServer::new(DEFAULT_CONTROL_PIPE_NAME);
-        while !pipe_signals.shutdown_requested.load(Ordering::Acquire)
-            && !CTRL_SHUTDOWN.load(Ordering::Acquire)
-        {
+        while !pipe_shutdown.load(Ordering::Acquire) && !CTRL_SHUTDOWN.load(Ordering::Acquire) {
             let Ok(mut conn) = server.accept() else {
                 thread::sleep(Duration::from_millis(50));
                 continue;
@@ -176,65 +222,140 @@ pub fn run_host(config: HostConfig) -> Result<(), String> {
         }
     });
 
-    let audio_signals = Arc::clone(&signals);
+    let audio_shutdown = Arc::clone(&shutdown_requested);
+    let audio_snapshot = Arc::clone(&snapshot);
     let engine_config = config.to_engine_config();
+    let initial_gain = config.to_gain_config();
+    let physical_id = selected.physical_id;
+    let virtual_id = selected.virtual_id;
     let audio_thread = thread::spawn(move || -> Result<(), String> {
         let _mmcss = MmcssGuard::enter_pro_audio();
         let backend =
             WasapiAudioBackend::new(physical_id, virtual_id).map_err(|err| err.to_string())?;
         let mut engine =
             DacLockEngine::new(backend, engine_config).map_err(|err| err.to_string())?;
+        let _ = engine.set_gain_and_ducking(initial_gain);
+        if engine.backend().virtual_device_id().is_none() {
+            let _ = engine.set_mode(OperatingMode::GamingBypass);
+        }
         let mut pcm_buf = vec![0i32; 960].into_boxed_slice();
+        let mut last_ui_sync = Instant::now();
 
-        while !audio_signals.shutdown_requested.load(Ordering::Acquire)
-            && !CTRL_SHUTDOWN.load(Ordering::Acquire)
-        {
-            let tray_mode = audio_signals
-                .requested_mode
-                .swap(TRAY_MODE_NONE, Ordering::AcqRel);
-            match tray_mode {
-                TRAY_MODE_AUTO => {
-                    let _ = engine.set_mode(OperatingMode::SilentBypassBitPerfect);
-                }
-                TRAY_MODE_FOCUS => {
-                    let _ = engine.set_mode(OperatingMode::FocusExclusive);
-                }
-                TRAY_MODE_GAMING => {
-                    let _ = engine.set_mode(OperatingMode::GamingBypass);
-                }
-                _ => {}
-            }
-
+        while !audio_shutdown.load(Ordering::Acquire) && !CTRL_SHUTDOWN.load(Ordering::Acquire) {
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     EngineCommand::Control { request, reply } => {
                         let resp = handle_control_request(&mut engine, request);
                         let _ = reply.send(resp);
                     }
+                    EngineCommand::Ui(ui_cmd) => match ui_cmd {
+                        UiCommand::ApplyDevices {
+                            physical_id,
+                            virtual_id,
+                            auto_route,
+                        } => {
+                            let has_v = virtual_id.is_some();
+                            let _ = engine.set_mode(OperatingMode::GamingBypass);
+                            engine.set_auto_route_default_device(auto_route);
+                            match engine
+                                .backend_mut()
+                                .reconfigure_devices(physical_id, virtual_id)
+                            {
+                                Ok(()) => {
+                                    if has_v {
+                                        let _ =
+                                            engine.set_mode(OperatingMode::SilentBypassBitPerfect);
+                                        update_snapshot(
+                                            &audio_snapshot,
+                                            engine.signal_path(),
+                                            true,
+                                            Some(
+                                                "设备配置已生效，物理 DAC 独占与虚拟声卡环回已启动。",
+                                            ),
+                                        );
+                                    } else {
+                                        update_snapshot(
+                                            &audio_snapshot,
+                                            engine.signal_path(),
+                                            false,
+                                            Some(
+                                                "未选择虚拟声卡，保持安全待机状态（不锁死 DAC）。",
+                                            ),
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    update_snapshot(
+                                        &audio_snapshot,
+                                        engine.signal_path(),
+                                        false,
+                                        Some(&format!("切换设备失败：{err}")),
+                                    );
+                                }
+                            }
+                        }
+                        UiCommand::SetMode(mode) => {
+                            let _ = engine.set_mode(mode);
+                            update_snapshot(
+                                &audio_snapshot,
+                                engine.signal_path(),
+                                engine.backend().virtual_device_id().is_some(),
+                                Some("已更新运行模式。"),
+                            );
+                        }
+                        UiCommand::SetGain(gain) => {
+                            let _ = engine.set_gain_and_ducking(gain);
+                        }
+                    },
                     EngineCommand::ClientDisconnected => {
                         let _ = engine.on_client_disconnected();
                     }
                 }
             }
 
-            let outcome = ring_consumer.read(&mut pcm_buf);
-            if outcome.read < pcm_buf.len() {
-                pcm_buf[outcome.read..].fill(0);
+            let sp = engine.signal_path();
+            if sp.operating_mode == OperatingMode::GamingBypass {
+                thread::sleep(Duration::from_millis(25));
+            } else {
+                let outcome = ring_consumer.read(&mut pcm_buf);
+                if outcome.read < pcm_buf.len() {
+                    pcm_buf[outcome.read..].fill(0);
+                }
+                let _ = engine.process_block(&pcm_buf);
             }
-            let _ = engine.process_block(&pcm_buf);
+
+            if last_ui_sync.elapsed() >= Duration::from_millis(250) {
+                update_snapshot(
+                    &audio_snapshot,
+                    engine.signal_path(),
+                    engine.backend().virtual_device_id().is_some(),
+                    None,
+                );
+                last_ui_sync = Instant::now();
+            }
         }
 
         let _ = engine.shutdown();
         Ok(())
     });
 
-    let tray_result = run_tray_loop(Arc::clone(&signals));
-    signals.shutdown_requested.store(true, Ordering::Release);
+    let (ui_tx, ui_rx) = mpsc::channel::<UiCommand>();
+    let forward_tx = cmd_tx.clone();
+    let _ui_bridge = thread::spawn(move || {
+        while let Ok(cmd) = ui_rx.recv() {
+            if forward_tx.send(EngineCommand::Ui(cmd)).is_err() {
+                break;
+            }
+        }
+    });
+
+    let ui_result = run_control_panel(config, ui_tx, snapshot, Arc::clone(&shutdown_requested));
+    shutdown_requested.store(true, Ordering::Release);
     let audio_result = audio_thread
         .join()
         .map_err(|_| "audio host thread panicked".to_string())?;
 
     drop(ring_host);
-    tray_result.map_err(|err| err.to_string())?;
+    ui_result.map_err(|err| err.to_string())?;
     audio_result
 }
