@@ -37,20 +37,28 @@ enum EngineCommand {
     ClientDisconnected,
 }
 
-fn select_endpoints(config: &HostConfig) -> Result<(String, Option<String>), String> {
+struct SelectedEndpoints {
+    physical_id: String,
+    physical_name: String,
+    virtual_id: Option<String>,
+    virtual_name: Option<String>,
+}
+
+fn select_endpoints(config: &HostConfig) -> Result<SelectedEndpoints, String> {
     let endpoints = enumerate_render_endpoints().map_err(|err| err.to_string())?;
     let default_id = default_render_endpoint_id().map_err(|err| err.to_string())?;
 
-    let virtual_id = endpoints
+    let virtual_ep = endpoints
         .iter()
         .find(|ep| {
             ep.friendly_name
                 .to_lowercase()
                 .contains(&config.virtual_device_hint.to_lowercase())
         })
-        .map(|ep| ep.id.clone());
+        .map(|ep| (ep.id.clone(), ep.friendly_name.clone()));
 
-    let physical_id = if let Some(hint) = config.physical_device_hint.as_deref() {
+    let virtual_id_ref = virtual_ep.as_ref().map(|(id, _)| id.as_str());
+    let physical_ep = if let Some(hint) = config.physical_device_hint.as_deref() {
         endpoints
             .iter()
             .find(|ep| {
@@ -58,22 +66,27 @@ fn select_endpoints(config: &HostConfig) -> Result<(String, Option<String>), Str
                     .to_lowercase()
                     .contains(&hint.to_lowercase())
             })
-            .map(|ep| ep.id.clone())
+            .map(|ep| (ep.id.clone(), ep.friendly_name.clone()))
             .ok_or_else(|| format!("physical endpoint matching '{hint}' not found"))?
     } else {
         endpoints
             .iter()
-            .find(|ep| Some(ep.id.as_str()) != virtual_id.as_deref() && ep.id == default_id)
+            .find(|ep| Some(ep.id.as_str()) != virtual_id_ref && ep.id == default_id)
             .or_else(|| {
                 endpoints
                     .iter()
-                    .find(|ep| Some(ep.id.as_str()) != virtual_id.as_deref())
+                    .find(|ep| Some(ep.id.as_str()) != virtual_id_ref)
             })
-            .map(|ep| ep.id.clone())
+            .map(|ep| (ep.id.clone(), ep.friendly_name.clone()))
             .ok_or_else(|| "no physical DAC render endpoint available".to_string())?
     };
 
-    Ok((physical_id, virtual_id))
+    Ok(SelectedEndpoints {
+        physical_id: physical_ep.0,
+        physical_name: physical_ep.1,
+        virtual_id: virtual_ep.as_ref().map(|(id, _)| id.clone()),
+        virtual_name: virtual_ep.map(|(_, name)| name),
+    })
 }
 
 fn install_panic_restore_hook(physical_device_id: String, auto_route: bool) {
@@ -91,7 +104,21 @@ pub fn run_host(config: HostConfig) -> Result<(), String> {
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
     }
-    let (physical_id, virtual_id) = select_endpoints(&config)?;
+    let selected = select_endpoints(&config)?;
+    let physical_id = selected.physical_id;
+    let virtual_id = selected.virtual_id;
+    println!("DacLock Audio Host starting...");
+    println!("  Physical DAC: {}", selected.physical_name);
+    match &selected.virtual_name {
+        Some(vname) => println!("  Virtual Loopback: {vname}"),
+        None => println!(
+            "  Virtual Loopback: not found (hint '{}'); running without system loopback",
+            config.virtual_device_hint
+        ),
+    }
+    println!(
+        "  Tray icon added to Windows notification area (right-click to switch mode or exit)."
+    );
     install_panic_restore_hook(physical_id.clone(), config.auto_route_default_device);
 
     let initial_format = StreamFormat {
