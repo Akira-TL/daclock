@@ -10,10 +10,15 @@ pub enum BackendError {
     UnsupportedSampleRate(u32),
     #[error("exclusive audio device is currently released")]
     ExclusiveReleased,
+    #[error("platform audio error: {0}")]
+    Platform(String),
 }
 
 pub trait AudioBackend {
     fn supported_sample_rates(&self) -> &[u32];
+    fn loopback_sample_rate_hz(&self) -> u32 {
+        48_000
+    }
     fn open_exclusive(&mut self, sample_rate_hz: u32, channels: u16) -> Result<(), BackendError>;
     fn release_exclusive(&mut self) -> Result<(), BackendError>;
     fn write_exclusive_samples(&mut self, samples: &[i32]) -> Result<(), BackendError>;

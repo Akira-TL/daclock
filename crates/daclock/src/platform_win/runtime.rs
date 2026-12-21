@@ -263,18 +263,33 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                                 .reconfigure_devices(physical_id, virtual_id)
                             {
                                 Ok(()) => {
-                                    let _ = engine.set_default_hardware_rate(default_rate_hz);
-                                    if has_v {
-                                        let _ =
-                                            engine.set_mode(OperatingMode::SilentBypassBitPerfect);
+                                    if let Err(err) =
+                                        engine.set_default_hardware_rate(default_rate_hz)
+                                    {
                                         update_snapshot(
                                             &audio_snapshot,
                                             engine.signal_path(),
-                                            true,
-                                            Some(
-                                                "设备与默认采样率已生效，物理 DAC 独占与虚拟声卡环回已启动。",
-                                            ),
+                                            has_v,
+                                            Some(&format!("设置默认采样率失败：{err}")),
                                         );
+                                    } else if has_v {
+                                        match engine.set_mode(OperatingMode::SilentBypassBitPerfect)
+                                        {
+                                            Ok(state) => update_snapshot(
+                                                &audio_snapshot,
+                                                state,
+                                                true,
+                                                Some(
+                                                    "设备与默认采样率已生效，物理 DAC 独占与虚拟声卡环回已启动。",
+                                                ),
+                                            ),
+                                            Err(err) => update_snapshot(
+                                                &audio_snapshot,
+                                                engine.signal_path(),
+                                                true,
+                                                Some(&format!("启动独占输出失败：{err}")),
+                                            ),
+                                        }
                                     } else {
                                         update_snapshot(
                                             &audio_snapshot,
@@ -323,7 +338,15 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                 if outcome.read < pcm_buf.len() {
                     pcm_buf[outcome.read..].fill(0);
                 }
-                let _ = engine.process_block(&pcm_buf);
+                if let Err(err) = engine.process_block(&pcm_buf) {
+                    update_snapshot(
+                        &audio_snapshot,
+                        engine.signal_path(),
+                        engine.backend().virtual_device_id().is_some(),
+                        Some(&format!("音频渲染错误：{err}")),
+                    );
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
 
             if last_ui_sync.elapsed() >= Duration::from_millis(250) {

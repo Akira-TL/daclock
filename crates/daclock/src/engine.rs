@@ -108,11 +108,9 @@ impl<B: AudioBackend> DacLockEngine<B> {
             backend.set_default_playback_to_virtual()?;
         }
         backend.open_exclusive(initial_rate, DEFAULT_CHANNELS)?;
-        let resampler = LoopbackResampler::new(
-            SYSTEM_LOOPBACK_RATE_HZ,
-            initial_rate,
-            usize::from(DEFAULT_CHANNELS),
-        )?;
+        let loopback_rate = backend.loopback_sample_rate_hz();
+        let resampler =
+            LoopbackResampler::new(loopback_rate, initial_rate, usize::from(DEFAULT_CHANNELS))?;
         Ok(Self {
             backend,
             config,
@@ -156,10 +154,12 @@ impl<B: AudioBackend> DacLockEngine<B> {
         let negotiated = self.negotiate_sample_rate(rate_hz)?;
         self.config.default_hardware_rate_hz = negotiated.hardware_sample_rate_hz;
         if !self.client_connected
-            && self.hardware_sample_rate_hz != negotiated.hardware_sample_rate_hz
+            && (self.hardware_sample_rate_hz != negotiated.hardware_sample_rate_hz
+                || self.resampler.source_rate_hz() != self.backend.loopback_sample_rate_hz())
         {
+            let loopback_rate = self.backend.loopback_sample_rate_hz();
             let next_resampler = LoopbackResampler::new(
-                SYSTEM_LOOPBACK_RATE_HZ,
+                loopback_rate,
                 negotiated.hardware_sample_rate_hz,
                 usize::from(self.hardware_channels),
             )?;
@@ -222,8 +222,9 @@ impl<B: AudioBackend> DacLockEngine<B> {
         let need_reopen = self.hardware_sample_rate_hz != negotiated.hardware_sample_rate_hz
             || self.hardware_channels != format.channels;
         if need_reopen {
+            let loopback_rate = self.backend.loopback_sample_rate_hz();
             let next_resampler = LoopbackResampler::new(
-                SYSTEM_LOOPBACK_RATE_HZ,
+                loopback_rate,
                 negotiated.hardware_sample_rate_hz,
                 usize::from(format.channels),
             )?;
