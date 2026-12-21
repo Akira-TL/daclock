@@ -14,7 +14,10 @@ version = "0.1.0"
 dependencies = [
  "daclock-ipc",
  "rubato",
+ "serde",
+ "serde_json",
  "thiserror",
+ "windows",
 ]
 
 [[package]]
