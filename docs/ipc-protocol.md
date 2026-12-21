@@ -45,3 +45,11 @@
 1. `ptr` 指向有效可读写内存区域，且在全部派生的 `RingProducer` / `RingConsumer` 存活期间保持有效不被解除映射；
 2. 内存区域起始地址按 `64` 字节对齐，长度不小于 `RingLayout::new(capacity_samples)?.total_bytes`；
 3. 同一份共享内存同时至多存在一个 `RingProducer` 实例与一个 `RingConsumer` 实例（严格单生产者单消费者）。
+
+## 三、Windows 原生传输层（`windows_transport`）
+
+Windows 平台传输层直接基于微软官方 `windows` crate 调用原生 Win32 接口，不依赖任何第三方 IPC 包装库：
+
+- **默认命名**：控制命名管道 `\\.\pipe\daclock-control-v1`；具名共享内存 `Local\daclock-pcm-ring-v1`。
+- **控制面（`WindowsControlPipeServer` / `WindowsControlPipeClient`）**：通过 `CreateNamedPipeW`、`ConnectNamedPipe`、`CreateFileW` 与 `ReadFile`/`WriteFile` 传输换行分隔 JSON 帧；遇到 `ERROR_BROKEN_PIPE`、`ERROR_PIPE_NOT_CONNECTED`、`ERROR_NO_DATA` 或零字节读取时统一映射为 `TransportError::Disconnected`，供宿主即时回收会话并接受下一次连接。
+- **数据面（`WindowsSharedRingHost` / `WindowsSharedRingClient`）**：通过 `CreateFileMappingW`/`OpenFileMappingW` 与 `MapViewOfFile` 映射具名共享内存，所有 Win32 句柄与视图映射均通过 RAII `Drop` 自动调用 `UnmapViewOfFile` 与 `CloseHandle` 释放。
