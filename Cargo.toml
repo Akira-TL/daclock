@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/daclock-ipc"]
+members = ["crates/daclock-ipc", "crates/daclock"]
 resolver = "3"
 
 [workspace.package]

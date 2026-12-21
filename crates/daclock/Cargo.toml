@@ -1,0 +1,9 @@
+[package]
+name = "daclock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+daclock-ipc = { path = "../daclock-ipc" }
+thiserror.workspace = true
