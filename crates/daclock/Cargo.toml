@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 daclock-ipc = { path = "../daclock-ipc" }
+rubato.workspace = true
 thiserror.workspace = true
