@@ -323,11 +323,7 @@ impl<B: AudioBackend> DacLockEngine<B> {
         Ok(())
     }
 
-    fn update_silence_state(&mut self, loopback_len: usize) {
-        let threshold = self.config.silence_threshold.unsigned_abs();
-        let active = self.scratch.loopback[..loopback_len]
-            .iter()
-            .any(|&sample| sample.unsigned_abs() > threshold);
+    fn update_silence_state(&mut self, active: bool) {
         if active {
             self.consecutive_silent_blocks = 0;
             self.system_is_silent = false;
@@ -337,6 +333,55 @@ impl<B: AudioBackend> DacLockEngine<B> {
                 self.system_is_silent = true;
             }
         }
+    }
+
+    fn pull_resampled_loopback(&mut self, chunk_len: usize) -> Result<(), EngineError> {
+        let threshold = self.config.silence_threshold.unsigned_abs();
+        if self.resampler.is_passthrough() {
+            let want = chunk_len.min(self.scratch.capacity());
+            let read = self
+                .backend
+                .read_system_loopback(&mut self.scratch.loopback[..want]);
+            let active = self.scratch.loopback[..read]
+                .iter()
+                .any(|&sample| sample.unsigned_abs() > threshold);
+            self.update_silence_state(active);
+            self.scratch.resampled[..read].copy_from_slice(&self.scratch.loopback[..read]);
+            self.scratch.resampled[read..chunk_len].fill(0);
+            return Ok(());
+        }
+
+        let mut any_active = false;
+        let mut iterations = 0usize;
+        while self.resampler.pending_output_samples() < chunk_len && iterations < 16 {
+            iterations += 1;
+            let want = self
+                .resampler
+                .next_input_chunk_samples()
+                .min(self.scratch.capacity());
+            let read = self
+                .backend
+                .read_system_loopback(&mut self.scratch.loopback[..want]);
+            if read == 0 {
+                break;
+            }
+            if self.scratch.loopback[..read]
+                .iter()
+                .any(|&sample| sample.unsigned_abs() > threshold)
+            {
+                any_active = true;
+            }
+            self.resampler.push_input(&self.scratch.loopback[..read])?;
+        }
+        self.resampler
+            .pull_output(&mut self.scratch.resampled[..chunk_len]);
+        if !any_active {
+            any_active = self.scratch.resampled[..chunk_len]
+                .iter()
+                .any(|&sample| sample.unsigned_abs() > threshold);
+        }
+        self.update_silence_state(any_active);
+        Ok(())
     }
 
     fn process_chunk(&mut self, chunk: &[i32]) -> Result<(), EngineError> {
@@ -353,21 +398,10 @@ impl<B: AudioBackend> DacLockEngine<B> {
             return Ok(());
         }
 
-        let want_loopback = self
-            .resampler
-            .required_input_samples(chunk_len)
-            .min(self.scratch.capacity());
-        let read = self
-            .backend
-            .read_system_loopback(&mut self.scratch.loopback[..want_loopback]);
-        self.update_silence_state(read);
+        self.pull_resampled_loopback(chunk_len)?;
 
         if !self.client_connected || self.paused {
             self.operating_mode = OperatingMode::SoftLimitedMixing;
-            self.resampler.push_and_pull(
-                &self.scratch.loopback[..read],
-                &mut self.scratch.resampled[..chunk_len],
-            )?;
             self.backend
                 .write_exclusive_samples(&self.scratch.resampled[..chunk_len])?;
             return Ok(());
@@ -380,10 +414,6 @@ impl<B: AudioBackend> DacLockEngine<B> {
         }
 
         self.operating_mode = OperatingMode::SoftLimitedMixing;
-        self.resampler.push_and_pull(
-            &self.scratch.loopback[..read],
-            &mut self.scratch.resampled[..chunk_len],
-        )?;
         self.mixer.mix_block(
             chunk,
             &self.scratch.resampled[..chunk_len],

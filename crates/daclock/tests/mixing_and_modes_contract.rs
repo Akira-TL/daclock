@@ -170,3 +170,38 @@ fn client_disconnect_from_focus_mode_falls_back_to_system_loopback() {
         .expect("disconnected engine must continue forwarding system loopback");
     assert_eq!(engine.backend().rendered_samples(), &system_audio);
 }
+
+#[test]
+fn demand_driven_resampling_produces_continuous_192khz_output_without_zero_gaps() {
+    let backend = MemoryAudioBackend::new(vec![48_000, 192_000]);
+    let config = EngineConfig {
+        default_hardware_rate_hz: 192_000,
+        ..EngineConfig::default()
+    };
+    let mut engine = DacLockEngine::new(backend, config).expect("192 kHz engine should init");
+    let loopback: Vec<i32> = (0..12_000)
+        .flat_map(|idx| {
+            let phase = 2.0 * std::f64::consts::PI * 1000.0 * (idx as f64) / 48_000.0;
+            let sample = (phase.sin() * 0.5 * 2_147_483_647.0) as i32;
+            [sample, sample]
+        })
+        .collect();
+    engine.backend_mut().push_loopback_samples(&loopback);
+
+    let silence = [0i32; 960];
+    for block_idx in 0..20 {
+        engine.backend_mut().clear_rendered_samples();
+        engine
+            .process_block(&silence)
+            .expect("192 kHz resampling block should succeed");
+        let rendered = engine.backend().rendered_samples();
+        assert_eq!(rendered.len(), silence.len());
+        if block_idx >= 1 {
+            let peak = rendered.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(
+                peak > 100_000_000,
+                "block {block_idx} had unexpected dropout peak={peak}"
+            );
+        }
+    }
+}

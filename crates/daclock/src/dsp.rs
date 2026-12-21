@@ -177,6 +177,57 @@ impl LoopbackResampler {
         self.channels
     }
 
+    pub fn is_passthrough(&self) -> bool {
+        self.resampler.is_none()
+    }
+
+    pub fn pending_output_samples(&self) -> usize {
+        self.pending_out.len()
+    }
+
+    pub fn next_input_chunk_samples(&self) -> usize {
+        if self.resampler.is_none() {
+            return 0;
+        }
+        let missing_frames = self.chunk_frames.saturating_sub(self.pending_in[0].len());
+        missing_frames.max(1) * self.channels
+    }
+
+    pub fn push_input(&mut self, interleaved_in: &[i32]) -> Result<(), ResamplerError> {
+        if self.resampler.is_none() {
+            return Ok(());
+        }
+        let frames_in = interleaved_in.len() / self.channels;
+        for frame in 0..frames_in {
+            for ch in 0..self.channels {
+                let sample = interleaved_in[frame * self.channels + ch];
+                self.pending_in[ch].push_overwrite_oldest(scale_to_unit_f64(sample));
+            }
+        }
+        while self.pending_in[0].len() >= self.chunk_frames {
+            for ch in 0..self.channels {
+                self.pending_in[ch].pop_into(&mut self.in_buffers[ch]);
+            }
+            if let Some(resampler) = self.resampler.as_mut() {
+                let (_, out_frames) = resampler
+                    .process_into_buffer(&self.in_buffers, &mut self.out_buffers, None)
+                    .map_err(|err| ResamplerError::ProcessFailed(err.to_string()))?;
+                for frame in 0..out_frames {
+                    for ch in 0..self.channels {
+                        let sample = unit_f64_to_i32(self.out_buffers[ch][frame]);
+                        self.pending_out.push_overwrite_oldest(sample);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn pull_output(&mut self, interleaved_out: &mut [i32]) {
+        let taken = self.pending_out.pop_into(interleaved_out);
+        interleaved_out[taken..].fill(0);
+    }
+
     pub fn required_input_samples(&self, output_samples: usize) -> usize {
         let out_frames = output_samples / self.channels;
         if out_frames == 0 {
@@ -202,34 +253,8 @@ impl LoopbackResampler {
             interleaved_out[copy_len..].fill(0);
             return Ok(());
         }
-
-        let frames_in = interleaved_in.len() / self.channels;
-        for frame in 0..frames_in {
-            for ch in 0..self.channels {
-                let sample = interleaved_in[frame * self.channels + ch];
-                self.pending_in[ch].push_overwrite_oldest(scale_to_unit_f64(sample));
-            }
-        }
-
-        while self.pending_in[0].len() >= self.chunk_frames {
-            for ch in 0..self.channels {
-                self.pending_in[ch].pop_into(&mut self.in_buffers[ch]);
-            }
-            if let Some(resampler) = self.resampler.as_mut() {
-                let (_, out_frames) = resampler
-                    .process_into_buffer(&self.in_buffers, &mut self.out_buffers, None)
-                    .map_err(|err| ResamplerError::ProcessFailed(err.to_string()))?;
-                for frame in 0..out_frames {
-                    for ch in 0..self.channels {
-                        let sample = unit_f64_to_i32(self.out_buffers[ch][frame]);
-                        self.pending_out.push_overwrite_oldest(sample);
-                    }
-                }
-            }
-        }
-
-        let taken = self.pending_out.pop_into(interleaved_out);
-        interleaved_out[taken..].fill(0);
+        self.push_input(interleaved_in)?;
+        self.pull_output(interleaved_out);
         Ok(())
     }
 }

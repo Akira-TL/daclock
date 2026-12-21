@@ -38,8 +38,8 @@ const CANDIDATE_RATES_HZ: [u32; 8] = [
     44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
 ];
 const EXCLUSIVE_WAIT_TIMEOUT_MS: u32 = 100;
-const JITTER_PREFILL_MS: usize = 20;
-const JITTER_MAX_MS: usize = 80;
+const JITTER_PREFILL_MS: usize = 30;
+const JITTER_MAX_MS: usize = 120;
 
 pub struct EndpointInfo {
     pub id: String,
@@ -384,12 +384,13 @@ impl Drop for MmcssGuard {
     }
 }
 
-fn is_ieee_float_format(fmt: &WAVEFORMATEX) -> bool {
+unsafe fn is_ieee_float_format(fmt_ptr: *const WAVEFORMATEX) -> bool {
+    let fmt = unsafe { &*fmt_ptr };
     if fmt.wFormatTag == 3 {
         return true;
     }
     if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE as u16 && fmt.cbSize >= 22 {
-        let ext = unsafe { &*(fmt as *const WAVEFORMATEX as *const WAVEFORMATEXTENSIBLE) };
+        let ext = unsafe { &*(fmt_ptr as *const WAVEFORMATEXTENSIBLE) };
         let sub: GUID = unsafe { std::ptr::addr_of!(ext.SubFormat).read_unaligned() };
         return sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
     }
@@ -476,14 +477,12 @@ fn start_loopback_worker(virtual_device_id: &str) -> Result<LoopbackWorker, Back
         let mix_ptr = client
             .GetMixFormat()
             .map_err(|e| BackendError::Platform(format!("loopback GetMixFormat: {e}")))?;
-        let mix = *mix_ptr;
+        let is_float = is_ieee_float_format(mix_ptr);
+        let sample_rate_hz = (*mix_ptr).nSamplesPerSec;
+        let channels = (*mix_ptr).nChannels as usize;
+        let bits_per_sample = (*mix_ptr).wBitsPerSample;
         CoTaskMemFree(Some(mix_ptr as *const _));
-        (
-            mix.nSamplesPerSec,
-            mix.nChannels as usize,
-            mix.wBitsPerSample,
-            is_ieee_float_format(&mix),
-        )
+        (sample_rate_hz, channels, bits_per_sample, is_float)
     };
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -494,6 +493,7 @@ fn start_loopback_worker(virtual_device_id: &str) -> Result<LoopbackWorker, Back
 
     let join = thread::spawn(move || {
         init_com_multithreaded();
+        let _mmcss = MmcssGuard::enter_pro_audio();
         let Ok(dev) = get_device_by_id(&dev_id) else {
             return;
         };
@@ -558,7 +558,7 @@ fn start_loopback_worker(virtual_device_id: &str) -> Result<LoopbackWorker, Back
                 let _ = unsafe { capture.ReleaseBuffer(frames_read) };
             }
             if !got_any {
-                thread::sleep(Duration::from_millis(2));
+                thread::sleep(Duration::from_millis(1));
             }
         }
         unsafe {
