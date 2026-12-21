@@ -120,11 +120,13 @@ fn install_panic_restore_hook(physical_device_id: String, auto_route: bool) {
 fn update_snapshot(
     snapshot: &Arc<Mutex<UiSnapshot>>,
     state: SignalPathState,
+    hardware_bit_depth: u16,
     virtual_connected: bool,
     note: Option<&str>,
 ) {
     if let Ok(mut guard) = snapshot.try_lock() {
         guard.signal_path = state;
+        guard.hardware_bit_depth = hardware_bit_depth;
         guard.virtual_connected = virtual_connected;
         if let Some(msg) = note {
             guard.status_note = msg.to_string();
@@ -179,6 +181,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
             client_connected: false,
             generation: 0,
         },
+        hardware_bit_depth: config.default_hardware_bit_depth,
         virtual_connected: has_virtual,
         status_note: initial_note,
     }));
@@ -226,12 +229,13 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
     let audio_snapshot = Arc::clone(&snapshot);
     let engine_config = config.to_engine_config();
     let initial_gain = config.to_gain_config();
+    let initial_bits = config.default_hardware_bit_depth;
     let physical_id = selected.physical_id;
     let virtual_id = selected.virtual_id;
     let audio_thread = thread::spawn(move || -> Result<(), String> {
         let _mmcss = MmcssGuard::enter_pro_audio();
-        let backend =
-            WasapiAudioBackend::new(physical_id, virtual_id).map_err(|err| err.to_string())?;
+        let backend = WasapiAudioBackend::new(physical_id, virtual_id, initial_bits)
+            .map_err(|err| err.to_string())?;
         let mut engine =
             DacLockEngine::new(backend, engine_config).map_err(|err| err.to_string())?;
         let _ = engine.set_gain_and_ducking(initial_gain);
@@ -253,22 +257,28 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                             physical_id,
                             virtual_id,
                             default_rate_hz,
+                            default_bit_depth,
                             auto_route,
                         } => {
                             let has_v = virtual_id.is_some();
                             let _ = engine.set_mode(OperatingMode::GamingBypass);
                             engine.set_auto_route_default_device(auto_route);
+                            engine
+                                .backend_mut()
+                                .set_preferred_bit_depth(default_bit_depth);
                             match engine
                                 .backend_mut()
                                 .reconfigure_devices(physical_id, virtual_id)
                             {
                                 Ok(()) => {
+                                    let active_bits = engine.backend().active_bit_depth();
                                     if let Err(err) =
                                         engine.set_default_hardware_rate(default_rate_hz)
                                     {
                                         update_snapshot(
                                             &audio_snapshot,
                                             engine.signal_path(),
+                                            active_bits,
                                             has_v,
                                             Some(&format!("设置默认采样率失败：{err}")),
                                         );
@@ -278,14 +288,16 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                                             Ok(state) => update_snapshot(
                                                 &audio_snapshot,
                                                 state,
+                                                engine.backend().active_bit_depth(),
                                                 true,
                                                 Some(
-                                                    "设备与默认采样率已生效，物理 DAC 独占与虚拟声卡环回已启动。",
+                                                    "设备与默认格式已生效，物理 DAC 独占与虚拟声卡环回已启动。",
                                                 ),
                                             ),
                                             Err(err) => update_snapshot(
                                                 &audio_snapshot,
                                                 engine.signal_path(),
+                                                active_bits,
                                                 true,
                                                 Some(&format!("启动独占输出失败：{err}")),
                                             ),
@@ -294,6 +306,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                                         update_snapshot(
                                             &audio_snapshot,
                                             engine.signal_path(),
+                                            active_bits,
                                             false,
                                             Some(
                                                 "未选择虚拟声卡，保持安全待机状态（不锁死 DAC）。",
@@ -305,6 +318,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                                     update_snapshot(
                                         &audio_snapshot,
                                         engine.signal_path(),
+                                        engine.backend().active_bit_depth(),
                                         false,
                                         Some(&format!("切换设备失败：{err}")),
                                     );
@@ -316,6 +330,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                             update_snapshot(
                                 &audio_snapshot,
                                 engine.signal_path(),
+                                engine.backend().active_bit_depth(),
                                 engine.backend().virtual_device_id().is_some(),
                                 Some("已更新运行模式。"),
                             );
@@ -342,6 +357,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                     update_snapshot(
                         &audio_snapshot,
                         engine.signal_path(),
+                        engine.backend().active_bit_depth(),
                         engine.backend().virtual_device_id().is_some(),
                         Some(&format!("音频渲染错误：{err}")),
                     );
@@ -353,6 +369,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                 update_snapshot(
                     &audio_snapshot,
                     engine.signal_path(),
+                    engine.backend().active_bit_depth(),
                     engine.backend().virtual_device_id().is_some(),
                     None,
                 );

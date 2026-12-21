@@ -1,7 +1,12 @@
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -33,6 +38,8 @@ const CANDIDATE_RATES_HZ: [u32; 8] = [
     44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
 ];
 const EXCLUSIVE_WAIT_TIMEOUT_MS: u32 = 100;
+const JITTER_PREFILL_MS: usize = 20;
+const JITTER_MAX_MS: usize = 80;
 
 pub struct EndpointInfo {
     pub id: String,
@@ -40,10 +47,44 @@ pub struct EndpointInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExclusiveFormatOption {
+    pub sample_rate_hz: u32,
+    pub bit_depth: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExclusiveSampleLayout {
     Pcm32,
     Pcm24In32,
     Pcm16,
+}
+
+fn layout_bits(layout: ExclusiveSampleLayout) -> u16 {
+    match layout {
+        ExclusiveSampleLayout::Pcm32 => 32,
+        ExclusiveSampleLayout::Pcm24In32 => 24,
+        ExclusiveSampleLayout::Pcm16 => 16,
+    }
+}
+
+fn preferred_layout_order(preferred_bits: u16) -> [ExclusiveSampleLayout; 3] {
+    match preferred_bits {
+        16 => [
+            ExclusiveSampleLayout::Pcm16,
+            ExclusiveSampleLayout::Pcm24In32,
+            ExclusiveSampleLayout::Pcm32,
+        ],
+        24 => [
+            ExclusiveSampleLayout::Pcm24In32,
+            ExclusiveSampleLayout::Pcm32,
+            ExclusiveSampleLayout::Pcm16,
+        ],
+        _ => [
+            ExclusiveSampleLayout::Pcm32,
+            ExclusiveSampleLayout::Pcm24In32,
+            ExclusiveSampleLayout::Pcm16,
+        ],
+    }
 }
 
 fn build_exclusive_format(
@@ -76,29 +117,32 @@ fn build_exclusive_format(
     }
 }
 
+fn is_layout_supported(
+    client: &IAudioClient,
+    sample_rate_hz: u32,
+    channels: u16,
+    layout: ExclusiveSampleLayout,
+) -> bool {
+    let fmt = build_exclusive_format(sample_rate_hz, channels, layout);
+    let hr = unsafe {
+        client.IsFormatSupported(
+            AUDCLNT_SHAREMODE_EXCLUSIVE,
+            &fmt.Format as *const WAVEFORMATEX,
+            None,
+        )
+    };
+    hr.is_ok()
+}
+
 fn find_supported_layout(
     client: &IAudioClient,
     sample_rate_hz: u32,
     channels: u16,
+    preferred_bits: u16,
 ) -> Option<ExclusiveSampleLayout> {
-    for layout in [
-        ExclusiveSampleLayout::Pcm32,
-        ExclusiveSampleLayout::Pcm24In32,
-        ExclusiveSampleLayout::Pcm16,
-    ] {
-        let fmt = build_exclusive_format(sample_rate_hz, channels, layout);
-        let hr = unsafe {
-            client.IsFormatSupported(
-                AUDCLNT_SHAREMODE_EXCLUSIVE,
-                &fmt.Format as *const WAVEFORMATEX,
-                None,
-            )
-        };
-        if hr.is_ok() {
-            return Some(layout);
-        }
-    }
-    None
+    preferred_layout_order(preferred_bits)
+        .into_iter()
+        .find(|&layout| is_layout_supported(client, sample_rate_hz, channels, layout))
 }
 
 fn device_id_string(device: &IMMDevice) -> Result<String, BackendError> {
@@ -188,19 +232,37 @@ fn probe_supported_rates(device: &IMMDevice) -> Vec<u32> {
     };
     let mut supported = Vec::new();
     for rate in CANDIDATE_RATES_HZ {
-        if find_supported_layout(&client, rate, 2).is_some() {
+        if find_supported_layout(&client, rate, 2, 32).is_some() {
             supported.push(rate);
         }
     }
     supported
 }
 
-pub fn probe_device_exclusive_rates(device_id: &str) -> Vec<u32> {
+pub fn probe_device_exclusive_formats(device_id: &str) -> Vec<ExclusiveFormatOption> {
     init_com_multithreaded();
     let Ok(device) = get_device_by_id(device_id) else {
         return Vec::new();
     };
-    probe_supported_rates(&device)
+    let Ok(client) = (unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
+        return Vec::new();
+    };
+    let mut options = Vec::new();
+    for rate in CANDIDATE_RATES_HZ {
+        for layout in [
+            ExclusiveSampleLayout::Pcm16,
+            ExclusiveSampleLayout::Pcm24In32,
+            ExclusiveSampleLayout::Pcm32,
+        ] {
+            if is_layout_supported(&client, rate, 2, layout) {
+                options.push(ExclusiveFormatOption {
+                    sample_rate_hz: rate,
+                    bit_depth: layout_bits(layout),
+                });
+            }
+        }
+    }
+    options
 }
 
 struct ExclusiveStream {
@@ -208,7 +270,6 @@ struct ExclusiveStream {
     render: IAudioRenderClient,
     event: HANDLE,
     buffer_frames: u32,
-    channels: u16,
     layout: ExclusiveSampleLayout,
     pending: Box<[i32]>,
     pending_len: usize,
@@ -225,19 +286,73 @@ impl Drop for ExclusiveStream {
     }
 }
 
-struct LoopbackStream {
-    client: IAudioClient,
-    capture: IAudioCaptureClient,
-    sample_rate_hz: u32,
-    channels: u16,
-    is_float: bool,
-    bits_per_sample: u16,
+struct LoopbackJitterBuffer {
+    queue: VecDeque<i32>,
+    prefill_samples: usize,
+    max_samples: usize,
+    primed: bool,
 }
 
-impl Drop for LoopbackStream {
+impl LoopbackJitterBuffer {
+    fn new(sample_rate_hz: u32) -> Self {
+        let samples_per_ms = (sample_rate_hz as usize * 2) / 1000;
+        let prefill_samples = (samples_per_ms * JITTER_PREFILL_MS).max(512);
+        let max_samples = (samples_per_ms * JITTER_MAX_MS).max(prefill_samples * 3);
+        Self {
+            queue: VecDeque::with_capacity(max_samples),
+            prefill_samples,
+            max_samples,
+            primed: false,
+        }
+    }
+
+    fn push_stereo(&mut self, left: i32, right: i32) {
+        if self.queue.len() + 2 > self.max_samples {
+            let _ = self.queue.pop_front();
+            let _ = self.queue.pop_front();
+        }
+        self.queue.push_back(left);
+        self.queue.push_back(right);
+        if !self.primed && self.queue.len() >= self.prefill_samples {
+            self.primed = true;
+        }
+    }
+
+    fn pop_into(&mut self, output: &mut [i32]) -> usize {
+        if !self.primed {
+            output.fill(0);
+            return output.len();
+        }
+        if self.queue.len() < output.len() {
+            let avail = self.queue.len();
+            for slot in &mut output[..avail] {
+                *slot = self.queue.pop_front().unwrap_or(0);
+            }
+            output[avail..].fill(0);
+            if self.queue.is_empty() {
+                self.primed = false;
+            }
+            return output.len();
+        }
+        for slot in output.iter_mut() {
+            *slot = self.queue.pop_front().unwrap_or(0);
+        }
+        output.len()
+    }
+}
+
+struct LoopbackWorker {
+    sample_rate_hz: u32,
+    stop: Arc<AtomicBool>,
+    jitter: Arc<Mutex<LoopbackJitterBuffer>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Drop for LoopbackWorker {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.client.Stop();
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -269,18 +384,210 @@ impl Drop for MmcssGuard {
     }
 }
 
+fn is_ieee_float_format(fmt: &WAVEFORMATEX) -> bool {
+    if fmt.wFormatTag == 3 {
+        return true;
+    }
+    if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE as u16 && fmt.cbSize >= 22 {
+        let ext = unsafe { &*(fmt as *const WAVEFORMATEX as *const WAVEFORMATEXTENSIBLE) };
+        let sub: GUID = unsafe { std::ptr::addr_of!(ext.SubFormat).read_unaligned() };
+        return sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    }
+    fmt.wFormatTag != WAVE_FORMAT_PCM as u16
+}
+
+fn decode_packet_to_jitter(
+    data_ptr: *const u8,
+    frames_read: usize,
+    channels: usize,
+    is_float: bool,
+    bits_per_sample: u16,
+    is_silent: bool,
+    jitter: &mut LoopbackJitterBuffer,
+) {
+    if is_silent || data_ptr.is_null() {
+        for _ in 0..frames_read {
+            jitter.push_stereo(0, 0);
+        }
+        return;
+    }
+    let ch = channels.max(1);
+    unsafe {
+        if is_float && bits_per_sample == 32 {
+            let src = slice::from_raw_parts(data_ptr as *const f32, frames_read * ch);
+            for frame in 0..frames_read {
+                let l = unit_f64_to_i32(f64::from(src[frame * ch]));
+                let r = if ch >= 2 {
+                    unit_f64_to_i32(f64::from(src[frame * ch + 1]))
+                } else {
+                    l
+                };
+                jitter.push_stereo(l, r);
+            }
+        } else if bits_per_sample == 32 {
+            let src = slice::from_raw_parts(data_ptr as *const i32, frames_read * ch);
+            for frame in 0..frames_read {
+                let l = src[frame * ch];
+                let r = if ch >= 2 { src[frame * ch + 1] } else { l };
+                jitter.push_stereo(l, r);
+            }
+        } else if bits_per_sample == 16 {
+            let src = slice::from_raw_parts(data_ptr as *const i16, frames_read * ch);
+            for frame in 0..frames_read {
+                let l = i32::from(src[frame * ch]) << 16;
+                let r = if ch >= 2 {
+                    i32::from(src[frame * ch + 1]) << 16
+                } else {
+                    l
+                };
+                jitter.push_stereo(l, r);
+            }
+        } else if bits_per_sample == 24 {
+            let raw = slice::from_raw_parts(data_ptr, frames_read * ch * 3);
+            for frame in 0..frames_read {
+                let base_l = frame * ch * 3;
+                let l = ((raw[base_l + 2] as u32) << 24
+                    | (raw[base_l + 1] as u32) << 16
+                    | (raw[base_l] as u32) << 8) as i32;
+                let r = if ch >= 2 {
+                    let base_r = base_l + 3;
+                    ((raw[base_r + 2] as u32) << 24
+                        | (raw[base_r + 1] as u32) << 16
+                        | (raw[base_r] as u32) << 8) as i32
+                } else {
+                    l
+                };
+                jitter.push_stereo(l, r);
+            }
+        } else {
+            for _ in 0..frames_read {
+                jitter.push_stereo(0, 0);
+            }
+        }
+    }
+}
+
+fn start_loopback_worker(virtual_device_id: &str) -> Result<LoopbackWorker, BackendError> {
+    let device = get_device_by_id(virtual_device_id)?;
+    let (sample_rate_hz, channels, bits_per_sample, is_float) = unsafe {
+        let client: IAudioClient = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| BackendError::Platform(format!("loopback probe Activate: {e}")))?;
+        let mix_ptr = client
+            .GetMixFormat()
+            .map_err(|e| BackendError::Platform(format!("loopback GetMixFormat: {e}")))?;
+        let mix = *mix_ptr;
+        CoTaskMemFree(Some(mix_ptr as *const _));
+        (
+            mix.nSamplesPerSec,
+            mix.nChannels as usize,
+            mix.wBitsPerSample,
+            is_ieee_float_format(&mix),
+        )
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let jitter = Arc::new(Mutex::new(LoopbackJitterBuffer::new(sample_rate_hz)));
+    let worker_stop = Arc::clone(&stop);
+    let worker_jitter = Arc::clone(&jitter);
+    let dev_id = virtual_device_id.to_string();
+
+    let join = thread::spawn(move || {
+        init_com_multithreaded();
+        let Ok(dev) = get_device_by_id(&dev_id) else {
+            return;
+        };
+        let Ok(client) = (unsafe { dev.Activate::<IAudioClient>(CLSCTX_ALL, None) }) else {
+            return;
+        };
+        let Ok(mix_ptr) = (unsafe { client.GetMixFormat() }) else {
+            return;
+        };
+        let init_res = unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                1_000_000,
+                0,
+                mix_ptr,
+                None,
+            )
+        };
+        unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
+        if init_res.is_err() {
+            return;
+        }
+        let Ok(capture) = (unsafe { client.GetService::<IAudioCaptureClient>() }) else {
+            return;
+        };
+        if unsafe { client.Start() }.is_err() {
+            return;
+        }
+
+        while !worker_stop.load(Ordering::Acquire) {
+            let mut got_any = false;
+            loop {
+                let Ok(packet_frames) = (unsafe { capture.GetNextPacketSize() }) else {
+                    break;
+                };
+                if packet_frames == 0 {
+                    break;
+                }
+                let mut data_ptr = std::ptr::null_mut();
+                let mut frames_read = 0u32;
+                let mut flags = 0u32;
+                let res = unsafe {
+                    capture.GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
+                };
+                if res.is_err() {
+                    break;
+                }
+                got_any = true;
+                let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
+                if let Ok(mut guard) = worker_jitter.lock() {
+                    decode_packet_to_jitter(
+                        data_ptr,
+                        frames_read as usize,
+                        channels,
+                        is_float,
+                        bits_per_sample,
+                        is_silent,
+                        &mut guard,
+                    );
+                }
+                let _ = unsafe { capture.ReleaseBuffer(frames_read) };
+            }
+            if !got_any {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        unsafe {
+            let _ = client.Stop();
+        }
+    });
+
+    Ok(LoopbackWorker {
+        sample_rate_hz,
+        stop,
+        jitter,
+        join: Some(join),
+    })
+}
+
 pub struct WasapiAudioBackend {
     physical_device_id: String,
     virtual_device_id: Option<String>,
     supported_rates: Vec<u32>,
+    preferred_bit_depth: u16,
     exclusive: Option<ExclusiveStream>,
-    loopback: Option<LoopbackStream>,
+    loopback: Option<LoopbackWorker>,
 }
 
 impl WasapiAudioBackend {
     pub fn new(
         physical_device_id: String,
         virtual_device_id: Option<String>,
+        preferred_bit_depth: u16,
     ) -> Result<Self, BackendError> {
         init_com_multithreaded();
         let physical = get_device_by_id(&physical_device_id)?;
@@ -289,13 +596,14 @@ impl WasapiAudioBackend {
             return Err(BackendError::NoSupportedRates);
         }
         let loopback = match virtual_device_id.as_deref() {
-            Some(id) => Some(open_loopback_stream(id)?),
+            Some(id) => Some(start_loopback_worker(id)?),
             None => None,
         };
         Ok(Self {
             physical_device_id,
             virtual_device_id,
             supported_rates,
+            preferred_bit_depth,
             exclusive: None,
             loopback,
         })
@@ -307,6 +615,16 @@ impl WasapiAudioBackend {
 
     pub fn virtual_device_id(&self) -> Option<&str> {
         self.virtual_device_id.as_deref()
+    }
+
+    pub fn active_bit_depth(&self) -> u16 {
+        self.exclusive
+            .as_ref()
+            .map_or(self.preferred_bit_depth, |s| layout_bits(s.layout))
+    }
+
+    pub fn set_preferred_bit_depth(&mut self, bits: u16) {
+        self.preferred_bit_depth = bits;
     }
 
     pub fn reconfigure_devices(
@@ -322,7 +640,7 @@ impl WasapiAudioBackend {
             return Err(BackendError::NoSupportedRates);
         }
         let loopback = match virtual_device_id.as_deref() {
-            Some(id) => Some(open_loopback_stream(id)?),
+            Some(id) => Some(start_loopback_worker(id)?),
             None => None,
         };
         self.physical_device_id = physical_device_id;
@@ -333,70 +651,17 @@ impl WasapiAudioBackend {
     }
 }
 
-fn is_ieee_float_format(fmt: &WAVEFORMATEX) -> bool {
-    if fmt.wFormatTag == 3 {
-        return true;
-    }
-    if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE as u16 && fmt.cbSize >= 22 {
-        let ext = unsafe { &*(fmt as *const WAVEFORMATEX as *const WAVEFORMATEXTENSIBLE) };
-        let sub: GUID = unsafe { std::ptr::addr_of!(ext.SubFormat).read_unaligned() };
-        return sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-    }
-    fmt.wFormatTag != WAVE_FORMAT_PCM as u16
-}
-
-fn open_loopback_stream(virtual_device_id: &str) -> Result<LoopbackStream, BackendError> {
-    let device = get_device_by_id(virtual_device_id)?;
-    unsafe {
-        let client: IAudioClient = device
-            .Activate(CLSCTX_ALL, None)
-            .map_err(|e| BackendError::Platform(format!("loopback Activate: {e}")))?;
-        let mix_ptr = client
-            .GetMixFormat()
-            .map_err(|e| BackendError::Platform(format!("loopback GetMixFormat: {e}")))?;
-        let mix = *mix_ptr;
-        let sample_rate_hz = mix.nSamplesPerSec;
-        let channels = mix.nChannels;
-        let bits_per_sample = mix.wBitsPerSample;
-        let is_float = is_ieee_float_format(&mix);
-        let hns_duration = 1_000_000i64;
-        let init_res = client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_LOOPBACK,
-            hns_duration,
-            0,
-            mix_ptr,
-            None,
-        );
-        CoTaskMemFree(Some(mix_ptr as *const _));
-        init_res.map_err(|e| BackendError::Platform(format!("loopback Initialize: {e}")))?;
-        let capture: IAudioCaptureClient = client
-            .GetService()
-            .map_err(|e| BackendError::Platform(format!("loopback GetService: {e}")))?;
-        client
-            .Start()
-            .map_err(|e| BackendError::Platform(format!("loopback Start: {e}")))?;
-        Ok(LoopbackStream {
-            client,
-            capture,
-            sample_rate_hz,
-            channels,
-            is_float,
-            bits_per_sample,
-        })
-    }
-}
-
 fn init_exclusive_client(
     device: &IMMDevice,
     sample_rate_hz: u32,
     channels: u16,
+    preferred_bits: u16,
 ) -> Result<(IAudioClient, ExclusiveSampleLayout), BackendError> {
     unsafe {
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
             .map_err(|e| BackendError::Platform(format!("exclusive Activate: {e}")))?;
-        let layout = find_supported_layout(&client, sample_rate_hz, channels)
+        let layout = find_supported_layout(&client, sample_rate_hz, channels, preferred_bits)
             .ok_or(BackendError::UnsupportedSampleRate(sample_rate_hz))?;
         let mut default_period = 0i64;
         let mut min_period = 0i64;
@@ -457,9 +722,15 @@ fn flush_one_exclusive_buffer(stream: &mut ExclusiveStream) -> Result<(), Backen
             .GetBuffer(frames)
             .map_err(|e| BackendError::Platform(format!("GetBuffer({frames}): {e}")))?;
         match stream.layout {
-            ExclusiveSampleLayout::Pcm32 | ExclusiveSampleLayout::Pcm24In32 => {
+            ExclusiveSampleLayout::Pcm32 => {
                 let dst = slice::from_raw_parts_mut(raw_ptr as *mut i32, total_samples);
                 dst.copy_from_slice(&stream.pending);
+            }
+            ExclusiveSampleLayout::Pcm24In32 => {
+                let dst = slice::from_raw_parts_mut(raw_ptr as *mut i32, total_samples);
+                for (out, &src) in dst.iter_mut().zip(stream.pending.iter()) {
+                    *out = src & !0xFF;
+                }
             }
             ExclusiveSampleLayout::Pcm16 => {
                 let dst = slice::from_raw_parts_mut(raw_ptr as *mut i16, total_samples);
@@ -485,7 +756,7 @@ impl AudioBackend for WasapiAudioBackend {
     fn loopback_sample_rate_hz(&self) -> u32 {
         self.loopback
             .as_ref()
-            .map_or(48_000, |stream| stream.sample_rate_hz)
+            .map_or(48_000, |worker| worker.sample_rate_hz)
     }
 
     fn open_exclusive(&mut self, sample_rate_hz: u32, channels: u16) -> Result<(), BackendError> {
@@ -494,7 +765,8 @@ impl AudioBackend for WasapiAudioBackend {
         }
         self.exclusive = None;
         let device = get_device_by_id(&self.physical_device_id)?;
-        let (client, layout) = init_exclusive_client(&device, sample_rate_hz, channels)?;
+        let (client, layout) =
+            init_exclusive_client(&device, sample_rate_hz, channels, self.preferred_bit_depth)?;
         unsafe {
             let event = CreateEventW(None, false, false, None)
                 .map_err(|e| BackendError::Platform(format!("CreateEventW: {e}")))?;
@@ -532,7 +804,6 @@ impl AudioBackend for WasapiAudioBackend {
                 render,
                 event,
                 buffer_frames,
-                channels,
                 layout,
                 pending: vec![0; pending_cap].into_boxed_slice(),
                 pending_len: 0,
@@ -562,70 +833,21 @@ impl AudioBackend for WasapiAudioBackend {
                 flush_one_exclusive_buffer(stream)?;
             }
         }
-        let _ = stream.channels;
         Ok(())
     }
 
     fn read_system_loopback(&mut self, output: &mut [i32]) -> usize {
-        let Some(stream) = self.loopback.as_mut() else {
+        let Some(worker) = self.loopback.as_ref() else {
+            output.fill(0);
             return 0;
         };
-        let channels = usize::from(stream.channels).max(1);
-        let mut written = 0usize;
-        unsafe {
-            while written < output.len() {
-                let Ok(packet_frames) = stream.capture.GetNextPacketSize() else {
-                    break;
-                };
-                if packet_frames == 0 {
-                    break;
-                }
-                let mut data_ptr = std::ptr::null_mut();
-                let mut frames_read = 0u32;
-                let mut flags = 0u32;
-                if stream
-                    .capture
-                    .GetBuffer(&mut data_ptr, &mut frames_read, &mut flags, None, None)
-                    .is_err()
-                {
-                    break;
-                }
-                let sample_count = (frames_read as usize * channels).min(output.len() - written);
-                let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
-                if is_silent || data_ptr.is_null() {
-                    output[written..written + sample_count].fill(0);
-                } else if stream.is_float && stream.bits_per_sample == 32 {
-                    let src = slice::from_raw_parts(data_ptr as *const f32, sample_count);
-                    for (dst, &val) in output[written..written + sample_count].iter_mut().zip(src) {
-                        *dst = unit_f64_to_i32(f64::from(val));
-                    }
-                } else if stream.bits_per_sample == 32 {
-                    let src = slice::from_raw_parts(data_ptr as *const i32, sample_count);
-                    output[written..written + sample_count].copy_from_slice(src);
-                } else if stream.bits_per_sample == 16 {
-                    let src = slice::from_raw_parts(data_ptr as *const i16, sample_count);
-                    for (dst, &val) in output[written..written + sample_count].iter_mut().zip(src) {
-                        *dst = i32::from(val) << 16;
-                    }
-                } else if stream.bits_per_sample == 24 {
-                    let raw = slice::from_raw_parts(data_ptr, sample_count * 3);
-                    for (idx, dst) in output[written..written + sample_count]
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        let b0 = raw[idx * 3] as u32;
-                        let b1 = raw[idx * 3 + 1] as u32;
-                        let b2 = raw[idx * 3 + 2] as u32;
-                        *dst = ((b2 << 24) | (b1 << 16) | (b0 << 8)) as i32;
-                    }
-                } else {
-                    output[written..written + sample_count].fill(0);
-                }
-                let _ = stream.capture.ReleaseBuffer(frames_read);
-                written += sample_count;
+        match worker.jitter.lock() {
+            Ok(mut guard) => guard.pop_into(output),
+            Err(_) => {
+                output.fill(0);
+                0
             }
         }
-        written
     }
 
     fn set_default_playback_to_virtual(&mut self) -> Result<(), BackendError> {
