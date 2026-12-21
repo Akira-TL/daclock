@@ -252,6 +252,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                         UiCommand::ApplyDevices {
                             physical_id,
                             virtual_id,
+                            default_rate_hz,
                             auto_route,
                         } => {
                             let has_v = virtual_id.is_some();
@@ -262,6 +263,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                                 .reconfigure_devices(physical_id, virtual_id)
                             {
                                 Ok(()) => {
+                                    let _ = engine.set_default_hardware_rate(default_rate_hz);
                                     if has_v {
                                         let _ =
                                             engine.set_mode(OperatingMode::SilentBypassBitPerfect);
@@ -270,7 +272,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                                             engine.signal_path(),
                                             true,
                                             Some(
-                                                "设备配置已生效，物理 DAC 独占与虚拟声卡环回已启动。",
+                                                "设备与默认采样率已生效，物理 DAC 独占与虚拟声卡环回已启动。",
                                             ),
                                         );
                                     } else {

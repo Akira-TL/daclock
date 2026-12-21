@@ -161,6 +161,14 @@ fn probe_supported_rates(device: &IMMDevice) -> Vec<u32> {
     supported
 }
 
+pub fn probe_device_exclusive_rates(device_id: &str) -> Vec<u32> {
+    init_com_multithreaded();
+    let Ok(device) = get_device_by_id(device_id) else {
+        return Vec::new();
+    };
+    probe_supported_rates(&device)
+}
+
 struct ExclusiveStream {
     client: IAudioClient,
     render: IAudioRenderClient,

@@ -34,7 +34,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::host_config::HostConfig;
-use crate::platform_win::wasapi::{EndpointInfo, enumerate_render_endpoints};
+use crate::platform_win::wasapi::{
+    EndpointInfo, enumerate_render_endpoints, probe_device_exclusive_rates,
+};
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const TIMER_REFRESH_ID: usize = 1;
@@ -44,6 +46,7 @@ const TRAY_UID: u32 = 1;
 const ID_STATUS_TEXT: usize = 2001;
 const ID_COMBO_PHYSICAL: usize = 2002;
 const ID_COMBO_VIRTUAL: usize = 2003;
+const ID_COMBO_RATE: usize = 2008;
 const ID_CHECK_AUTO_ROUTE: usize = 2004;
 const ID_BTN_REFRESH: usize = 2005;
 const ID_BTN_APPLY: usize = 2006;
@@ -64,8 +67,9 @@ const CMD_MODE_GAMING: usize = 1003;
 const CMD_EXIT: usize = 1099;
 
 const WINDOW_W: i32 = 560;
-const WINDOW_H: i32 = 470;
+const WINDOW_H: i32 = 500;
 const BST_CHECKED_VAL: usize = 1;
+const CBN_SELCHANGE_CODE: usize = 1;
 const TBM_GETPOS: u32 = 0x0400;
 const VBCABLE_URL: &str = "https://vb-audio.com/Cable/";
 
@@ -73,6 +77,7 @@ pub enum UiCommand {
     ApplyDevices {
         physical_id: String,
         virtual_id: Option<String>,
+        default_rate_hz: u32,
         auto_route: bool,
     },
     SetMode(OperatingMode),
@@ -91,10 +96,12 @@ struct PanelState {
     shutdown_requested: Arc<AtomicBool>,
     config: HostConfig,
     endpoints: Vec<EndpointInfo>,
+    supported_rates: Vec<u32>,
     font: HFONT,
     status_hwnd: HWND,
     physical_combo: HWND,
     virtual_combo: HWND,
+    rate_combo: HWND,
     auto_route_check: HWND,
     radio_auto: HWND,
     radio_focus: HWND,
@@ -276,6 +283,47 @@ fn populate_device_combos(state: &mut PanelState) {
             None,
         );
     }
+    populate_rate_combo(state);
+}
+
+fn populate_rate_combo(state: &mut PanelState) {
+    unsafe {
+        SendMessageW(state.rate_combo, CB_RESETCONTENT, None, None);
+    }
+    state.supported_rates.clear();
+    let p_sel = unsafe { SendMessageW(state.physical_combo, CB_GETCURSEL, None, None).0 };
+    if p_sel < 0 || (p_sel as usize) >= state.endpoints.len() {
+        return;
+    }
+    let rates = probe_device_exclusive_rates(&state.endpoints[p_sel as usize].id);
+    state.supported_rates = if rates.is_empty() {
+        vec![48_000]
+    } else {
+        rates
+    };
+    let mut selected_idx = 0usize;
+    for (idx, &rate) in state.supported_rates.iter().enumerate() {
+        let label = to_wide_null(&format!("{rate} Hz"));
+        unsafe {
+            SendMessageW(
+                state.rate_combo,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(label.as_ptr() as isize)),
+            );
+        }
+        if rate == state.config.default_hardware_rate_hz {
+            selected_idx = idx;
+        }
+    }
+    unsafe {
+        SendMessageW(
+            state.rate_combo,
+            CB_SETCURSEL,
+            Some(WPARAM(selected_idx)),
+            None,
+        );
+    }
 }
 
 fn sync_mode_radios(state: &PanelState, mode: OperatingMode) {
@@ -335,16 +383,24 @@ fn apply_selected_devices(state: &mut PanelState) {
     } else {
         None
     };
+    let r_sel = unsafe { SendMessageW(state.rate_combo, CB_GETCURSEL, None, None).0 };
+    let default_rate_hz = if r_sel >= 0 && (r_sel as usize) < state.supported_rates.len() {
+        state.supported_rates[r_sel as usize]
+    } else {
+        state.config.default_hardware_rate_hz
+    };
     let auto_route = is_checked(state.auto_route_check);
 
     state.config.physical_device_id = Some(physical_id.clone());
     state.config.virtual_device_id = virtual_id.clone();
+    state.config.default_hardware_rate_hz = default_rate_hz;
     state.config.auto_route_default_device = auto_route;
     let _ = state.config.save_default();
 
     let _ = state.cmd_tx.send(UiCommand::ApplyDevices {
         physical_id,
         virtual_id,
+        default_rate_hz,
         auto_route,
     });
 }
@@ -474,7 +530,13 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_COMMAND => {
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
-                handle_command(hwnd, state, wparam.0 & 0xFFFF);
+                let cmd_id = wparam.0 & 0xFFFF;
+                let notify_code = (wparam.0 >> 16) & 0xFFFF;
+                if cmd_id == ID_COMBO_PHYSICAL && notify_code == CBN_SELCHANGE_CODE {
+                    populate_rate_combo(state);
+                } else {
+                    handle_command(hwnd, state, cmd_id);
+                }
             }
             LRESULT(0)
         }
@@ -601,7 +663,7 @@ pub fn run_control_panel(
             "BUTTON",
             "音频设备与虚拟声卡路由",
             WINDOW_STYLE(BS_GROUPBOX as u32),
-            Rect(14, 102, 516, 134),
+            Rect(14, 102, 516, 164),
             0,
             font,
         );
@@ -641,12 +703,30 @@ pub fn run_control_panel(
             ID_COMBO_VIRTUAL,
             font,
         );
+        let _ = create_control(
+            hwnd,
+            "STATIC",
+            "默认采样率：",
+            WINDOW_STYLE(0),
+            Rect(26, 188, 92, 22),
+            0,
+            font,
+        );
+        let rate_combo = create_control(
+            hwnd,
+            "COMBOBOX",
+            "",
+            WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
+            Rect(120, 184, 180, 180),
+            ID_COMBO_RATE,
+            font,
+        );
         let auto_route_check = create_control(
             hwnd,
             "BUTTON",
             "接管时自动将 Windows 默认播放设备切至虚拟声卡",
             WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-            Rect(26, 184, 480, 20),
+            Rect(26, 214, 480, 20),
             ID_CHECK_AUTO_ROUTE,
             font,
         );
@@ -655,7 +735,7 @@ pub fn run_control_panel(
             "BUTTON",
             "刷新设备",
             WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-            Rect(26, 206, 100, 24),
+            Rect(26, 236, 100, 24),
             ID_BTN_REFRESH,
             font,
         );
@@ -664,7 +744,7 @@ pub fn run_control_panel(
             "BUTTON",
             "应用并接管",
             WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-            Rect(136, 206, 120, 24),
+            Rect(136, 236, 120, 24),
             ID_BTN_APPLY,
             font,
         );
@@ -673,7 +753,7 @@ pub fn run_control_panel(
             "BUTTON",
             "下载虚拟声卡 (VB-CABLE)...",
             WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-            Rect(266, 206, 250, 24),
+            Rect(266, 236, 250, 24),
             ID_BTN_DOWNLOAD_VBCABLE,
             font,
         );
@@ -683,7 +763,7 @@ pub fn run_control_panel(
             "BUTTON",
             "运行模式（关闭窗口将最小化至系统托盘）",
             WINDOW_STYLE(BS_GROUPBOX as u32),
-            Rect(14, 244, 516, 94),
+            Rect(14, 274, 516, 94),
             0,
             font,
         );
@@ -692,7 +772,7 @@ pub fn run_control_panel(
             "BUTTON",
             "自动（系统无声时静音旁路直通 / 发声时防削波软限幅混音）",
             WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP,
-            Rect(26, 266, 490, 20),
+            Rect(26, 296, 490, 20),
             ID_RADIO_AUTO,
             font,
         );
@@ -701,7 +781,7 @@ pub fn run_control_panel(
             "BUTTON",
             "专注免打扰模式（强制屏蔽系统声，锁死音乐原码直通）",
             WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-            Rect(26, 289, 490, 20),
+            Rect(26, 319, 490, 20),
             ID_RADIO_FOCUS,
             font,
         );
@@ -710,7 +790,7 @@ pub fn run_control_panel(
             "BUTTON",
             "游戏直通 / 安全待机（释放物理 DAC 独占并还原系统默认设备）",
             WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-            Rect(26, 312, 490, 20),
+            Rect(26, 342, 490, 20),
             ID_RADIO_GAMING,
             font,
         );
@@ -720,7 +800,7 @@ pub fn run_control_panel(
             "BUTTON",
             "混音增益与闪避",
             WINDOW_STYLE(BS_GROUPBOX as u32),
-            Rect(14, 344, 516, 86),
+            Rect(14, 374, 516, 86),
             0,
             font,
         );
@@ -729,7 +809,7 @@ pub fn run_control_panel(
             "STATIC",
             &format!("音乐主音量：{:.0} dB", config.primary_gain_db),
             WINDOW_STYLE(0),
-            Rect(26, 366, 150, 20),
+            Rect(26, 396, 150, 20),
             ID_LABEL_PRIMARY,
             font,
         );
@@ -738,7 +818,7 @@ pub fn run_control_panel(
             trackbar_class,
             "",
             WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
-            Rect(176, 362, 160, 24),
+            Rect(176, 392, 160, 24),
             ID_SLIDER_PRIMARY,
             font,
         );
@@ -747,7 +827,7 @@ pub fn run_control_panel(
             "STATIC",
             &format!("系统副流音量：{:.0} dB", config.system_gain_db),
             WINDOW_STYLE(0),
-            Rect(26, 394, 150, 20),
+            Rect(26, 424, 150, 20),
             ID_LABEL_SYSTEM,
             font,
         );
@@ -756,7 +836,7 @@ pub fn run_control_panel(
             trackbar_class,
             "",
             WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
-            Rect(176, 390, 160, 24),
+            Rect(176, 420, 160, 24),
             ID_SLIDER_SYSTEM,
             font,
         );
@@ -765,7 +845,7 @@ pub fn run_control_panel(
             "BUTTON",
             "系统发声闪避 (-12 dB)",
             WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-            Rect(352, 376, 170, 22),
+            Rect(352, 406, 170, 22),
             ID_CHECK_DUCKING,
             font,
         );
@@ -826,10 +906,12 @@ pub fn run_control_panel(
             shutdown_requested,
             config,
             endpoints: Vec::new(),
+            supported_rates: Vec::new(),
             font,
             status_hwnd,
             physical_combo,
             virtual_combo,
+            rate_combo,
             auto_route_check,
             radio_auto,
             radio_focus,

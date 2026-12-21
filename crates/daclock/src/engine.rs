@@ -149,6 +149,30 @@ impl<B: AudioBackend> DacLockEngine<B> {
         self.config.auto_route_default_device = enabled;
     }
 
+    pub fn set_default_hardware_rate(
+        &mut self,
+        rate_hz: u32,
+    ) -> Result<SignalPathState, EngineError> {
+        let negotiated = self.negotiate_sample_rate(rate_hz)?;
+        self.config.default_hardware_rate_hz = negotiated.hardware_sample_rate_hz;
+        if !self.client_connected
+            && self.hardware_sample_rate_hz != negotiated.hardware_sample_rate_hz
+        {
+            let next_resampler = LoopbackResampler::new(
+                SYSTEM_LOOPBACK_RATE_HZ,
+                negotiated.hardware_sample_rate_hz,
+                usize::from(self.hardware_channels),
+            )?;
+            if self.mode_override != ModeOverride::GamingBypass {
+                self.backend
+                    .open_exclusive(negotiated.hardware_sample_rate_hz, self.hardware_channels)?;
+            }
+            self.hardware_sample_rate_hz = negotiated.hardware_sample_rate_hz;
+            self.resampler = next_resampler;
+        }
+        Ok(self.signal_path())
+    }
+
     pub fn ducking_envelope(&self) -> f64 {
         self.mixer.ducking_envelope()
     }
