@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+EXPECTED_IDENT="Akira-TL <Akira.TL.code@outlook.com>"
+
+author_raw="$(git var GIT_AUTHOR_IDENT)"
+committer_raw="$(git var GIT_COMMITTER_IDENT)"
+
+author_ident="$(printf '%s\n' "$author_raw" | sed -E 's/ [0-9]+ [-+][0-9]{4}$//')"
+committer_ident="$(printf '%s\n' "$committer_raw" | sed -E 's/ [0-9]+ [-+][0-9]{4}$//')"
+
+if [[ "$author_ident" != "$EXPECTED_IDENT" ]]; then
+  printf 'ERROR: Git author identity mismatch in daclock.\n' >&2
+  printf '  Expected: %s\n  Actual:   %s\n' "$EXPECTED_IDENT" "$author_ident" >&2
+  printf '  Run ./scripts/setup-hooks.sh to restore repository identity.\n' >&2
+  exit 1
+fi
+
+if [[ "$committer_ident" != "$EXPECTED_IDENT" ]]; then
+  printf 'ERROR: Git committer identity mismatch in daclock.\n' >&2
+  printf '  Expected: %s\n  Actual:   %s\n' "$EXPECTED_IDENT" "$committer_ident" >&2
+  printf '  Run ./scripts/setup-hooks.sh to restore repository identity.\n' >&2
+  exit 1
+fi

@@ -1,0 +1,6 @@
+/target/
+/logs/
+/.venv/
+/.agents/
+*.log
+.DS_Store

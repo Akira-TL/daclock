@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+EXPECTED_IDENT="Akira-TL <Akira.TL.code@outlook.com>"
+EXPECTED_REPO_PATTERN="Akira-TL/daclock"
+ZERO_OID_RE='^0+$'
+
+remote_url="${2:-}"
+if [[ "$remote_url" != *"$EXPECTED_REPO_PATTERN"* ]]; then
+  printf 'ERROR: Remote URL mismatch for daclock: %s\n' "$remote_url" >&2
+  printf '  Expected remote belonging to %s\n' "$EXPECTED_REPO_PATTERN" >&2
+  exit 1
+fi
+
+while read -r local_ref local_oid remote_ref remote_oid; do
+  if [[ -z "${local_oid:-}" ]] || [[ "$local_oid" =~ $ZERO_OID_RE ]]; then
+    continue
+  fi
+  if [[ "$remote_oid" =~ $ZERO_OID_RE ]]; then
+    rev_range="$local_oid"
+  else
+    rev_range="${remote_oid}..${local_oid}"
+  fi
+  while IFS='|' read -r sha author_ident committer_ident; do
+    [[ -z "$sha" ]] && continue
+    if [[ "$author_ident" != "$EXPECTED_IDENT" ]] || [[ "$committer_ident" != "$EXPECTED_IDENT" ]]; then
+      printf 'ERROR: Identity mismatch in commit %s before push.\n' "$sha" >&2
+      printf '  Expected:  %s\n' "$EXPECTED_IDENT" >&2
+      printf '  Author:    %s\n  Committer: %s\n' "$author_ident" "$committer_ident" >&2
+      exit 1
+    fi
+  done < <(git log "$rev_range" --format='%H|%an <%ae>|%cn <%ce>')
+done
