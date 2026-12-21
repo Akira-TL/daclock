@@ -4,6 +4,7 @@ use thiserror::Error;
 use crate::backend::{AudioBackend, BackendError};
 
 const DEFAULT_SCRATCH_SAMPLES: usize = 4096;
+const DEFAULT_CHANNELS: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineConfig {
@@ -43,6 +44,7 @@ pub struct DacLockEngine<B: AudioBackend> {
     config: EngineConfig,
     source_format: Option<StreamFormat>,
     hardware_sample_rate_hz: u32,
+    hardware_channels: u16,
     integer_downsampled: bool,
     operating_mode: OperatingMode,
     client_connected: bool,
@@ -65,12 +67,13 @@ impl<B: AudioBackend> DacLockEngine<B> {
         } else {
             supported[0]
         };
-        backend.open_exclusive(initial_rate, 2)?;
+        backend.open_exclusive(initial_rate, DEFAULT_CHANNELS)?;
         Ok(Self {
             backend,
             config,
             source_format: None,
             hardware_sample_rate_hz: initial_rate,
+            hardware_channels: DEFAULT_CHANNELS,
             integer_downsampled: false,
             operating_mode: OperatingMode::SilentBypassBitPerfect,
             client_connected: false,
@@ -137,10 +140,13 @@ impl<B: AudioBackend> DacLockEngine<B> {
             .validate()
             .map_err(|_| EngineError::InvalidStreamFormat)?;
         let negotiated = self.negotiate_sample_rate(format.sample_rate_hz)?;
-        if self.hardware_sample_rate_hz != negotiated.hardware_sample_rate_hz {
+        let need_reopen = self.hardware_sample_rate_hz != negotiated.hardware_sample_rate_hz
+            || self.hardware_channels != format.channels;
+        if need_reopen {
             self.backend
                 .open_exclusive(negotiated.hardware_sample_rate_hz, format.channels)?;
             self.hardware_sample_rate_hz = negotiated.hardware_sample_rate_hz;
+            self.hardware_channels = format.channels;
         }
         self.source_format = Some(format);
         self.integer_downsampled = negotiated.integer_downsampled;
@@ -175,44 +181,39 @@ impl<B: AudioBackend> DacLockEngine<B> {
         &mut self,
         primary_samples: &[i32],
     ) -> Result<SignalPathState, EngineError> {
-        if primary_samples.len() > self.loopback_scratch.len() {
-            self.loopback_scratch.resize(primary_samples.len(), 0);
-            self.mix_scratch.resize(primary_samples.len(), 0);
-        }
-        let block_len = primary_samples.len();
-        self.loopback_scratch[..block_len].fill(0);
-        let read = self
-            .backend
-            .read_system_loopback(&mut self.loopback_scratch[..block_len]);
-        self.update_silence_state(read);
+        let scratch_cap = self.loopback_scratch.len();
+        for chunk in primary_samples.chunks(scratch_cap) {
+            let chunk_len = chunk.len();
+            self.loopback_scratch[..chunk_len].fill(0);
+            let read = self
+                .backend
+                .read_system_loopback(&mut self.loopback_scratch[..chunk_len]);
+            self.update_silence_state(read);
 
-        if self.paused {
-            self.operating_mode = if self.system_is_silent {
-                OperatingMode::SilentBypassBitPerfect
-            } else {
-                OperatingMode::SoftLimitedMixing
-            };
+            if self.paused {
+                self.operating_mode = OperatingMode::SoftLimitedMixing;
+                self.backend
+                    .write_exclusive_samples(&self.loopback_scratch[..chunk_len])?;
+                continue;
+            }
+
+            if self.system_is_silent {
+                self.operating_mode = OperatingMode::SilentBypassBitPerfect;
+                self.backend.write_exclusive_samples(chunk)?;
+                continue;
+            }
+
+            self.operating_mode = OperatingMode::SoftLimitedMixing;
+            for ((dst, &primary), &loopback) in self.mix_scratch[..chunk_len]
+                .iter_mut()
+                .zip(chunk.iter())
+                .zip(self.loopback_scratch[..chunk_len].iter())
+            {
+                *dst = primary.saturating_add(loopback);
+            }
             self.backend
-                .write_exclusive_samples(&self.loopback_scratch[..block_len])?;
-            return Ok(self.signal_path());
+                .write_exclusive_samples(&self.mix_scratch[..chunk_len])?;
         }
-
-        if self.system_is_silent {
-            self.operating_mode = OperatingMode::SilentBypassBitPerfect;
-            self.backend.write_exclusive_samples(primary_samples)?;
-            return Ok(self.signal_path());
-        }
-
-        self.operating_mode = OperatingMode::SoftLimitedMixing;
-        for ((dst, &primary), &loopback) in self.mix_scratch[..block_len]
-            .iter_mut()
-            .zip(primary_samples.iter())
-            .zip(self.loopback_scratch[..block_len].iter())
-        {
-            *dst = primary.saturating_add(loopback);
-        }
-        self.backend
-            .write_exclusive_samples(&self.mix_scratch[..block_len])?;
         Ok(self.signal_path())
     }
 

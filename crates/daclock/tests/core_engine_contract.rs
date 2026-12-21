@@ -113,4 +113,23 @@ fn silent_bypass_passes_16_24_and_32_bit_samples_bit_exact_after_hysteresis() {
         OperatingMode::SilentBypassBitPerfect
     );
     assert_eq!(engine.backend().rendered_samples(), &primary);
+
+    for (rate, depth, samples) in [
+        (
+            44_100,
+            BitDepth::Pcm16,
+            [i16::MIN as i32, -100, 0, i16::MAX as i32],
+        ),
+        (96_000, BitDepth::Pcm24, [-8_388_608, -1, 1, 8_388_607]),
+    ] {
+        engine
+            .configure_stream(stereo(rate, depth), 2)
+            .expect("stream should switch");
+        engine.backend_mut().clear_rendered_samples();
+        let st = engine
+            .process_block(&samples)
+            .expect("silent bypass should preserve samples");
+        assert_eq!(st.operating_mode, OperatingMode::SilentBypassBitPerfect);
+        assert_eq!(engine.backend().rendered_samples(), &samples);
+    }
 }
