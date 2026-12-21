@@ -20,7 +20,7 @@ fn mixes_48khz_loopback_with_44_1_96_and_192khz_without_hard_clipping() {
             .expect("target rate should open");
 
         let loud_primary = vec![(i32::MAX / 10) * 9; 1024];
-        let loud_system = vec![(i32::MAX / 10) * 9; 1024];
+        let loud_system = vec![(i32::MAX / 10) * 9; 2048];
         engine.backend_mut().push_loopback_samples(&loud_system);
         engine.backend_mut().push_loopback_samples(&loud_system);
 
@@ -40,7 +40,7 @@ fn mixes_48khz_loopback_with_44_1_96_and_192khz_without_hard_clipping() {
 }
 
 #[test]
-fn ducking_smoothly_attenuates_primary_when_system_active_and_recovers() {
+fn ducking_smoothly_attenuates_and_recovers_after_system_goes_silent() {
     let backend = MemoryAudioBackend::new(vec![48_000]);
     let config = EngineConfig {
         default_hardware_rate_hz: 48_000,
@@ -71,19 +71,23 @@ fn ducking_smoothly_attenuates_primary_when_system_active_and_recovers() {
     let ducked_env = engine.ducking_envelope();
     assert!(ducked_env < 0.4);
 
-    engine
-        .set_gain_and_ducking(GainConfig {
-            primary_gain_db: 0.0,
-            system_gain_db: -6.0,
-            ducking_enabled: false,
-            ducking_attenuation_db: -12.0,
-        })
-        .expect("disabling ducking should succeed");
-    for _ in 0..20 {
-        engine.backend_mut().push_loopback_samples(&active_system);
-        let _ = engine.process_block(&primary).expect("mix should succeed");
+    let mut saw_gradual_recovery = false;
+    let mut final_mode = OperatingMode::SoftLimitedMixing;
+    for _ in 0..40 {
+        engine.backend_mut().push_loopback_samples(&[0; 64]);
+        let st = engine
+            .process_block(&primary)
+            .expect("silent recovery block should succeed");
+        let env = engine.ducking_envelope();
+        if env > ducked_env && env < 1.0 {
+            saw_gradual_recovery = true;
+            assert_eq!(st.operating_mode, OperatingMode::SoftLimitedMixing);
+        }
+        final_mode = st.operating_mode;
     }
-    assert!(engine.ducking_envelope() > ducked_env);
+    assert!(saw_gradual_recovery);
+    assert_eq!(engine.ducking_envelope(), 1.0);
+    assert_eq!(final_mode, OperatingMode::SilentBypassBitPerfect);
 }
 
 #[test]
@@ -139,17 +143,24 @@ fn gaming_bypass_releases_exclusive_and_restores_default_device() {
 }
 
 #[test]
-fn client_disconnect_falls_back_smoothly_to_system_loopback_forwarding() {
+fn client_disconnect_from_focus_mode_falls_back_to_system_loopback() {
     let backend = MemoryAudioBackend::new(vec![48_000]);
     let mut engine =
         DacLockEngine::new(backend, EngineConfig::default()).expect("engine should initialize");
     engine
         .configure_stream(stereo(48_000, BitDepth::Pcm24), 1)
         .expect("48 kHz should open");
+    engine
+        .set_mode(OperatingMode::FocusExclusive)
+        .expect("focus mode should activate");
 
     let disconnected = engine.on_client_disconnected();
     assert!(!disconnected.client_connected);
     assert_eq!(disconnected.source_format, None);
+    assert_eq!(
+        disconnected.operating_mode,
+        OperatingMode::SoftLimitedMixing
+    );
 
     let system_audio = [10_000, -10_000, 20_000, -20_000];
     engine.backend_mut().push_loopback_samples(&system_audio);

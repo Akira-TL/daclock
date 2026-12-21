@@ -86,7 +86,7 @@ fn silent_bypass_passes_16_24_and_32_bit_samples_bit_exact_after_hysteresis() {
         i32::MAX,
     ];
 
-    engine.backend_mut().push_loopback_samples(&[5000; 8]);
+    engine.backend_mut().push_loopback_samples(&[5000; 2]);
     let mixing_state = engine
         .process_block(&primary)
         .expect("active loopback should mix");
@@ -95,7 +95,7 @@ fn silent_bypass_passes_16_24_and_32_bit_samples_bit_exact_after_hysteresis() {
         OperatingMode::SoftLimitedMixing
     );
 
-    engine.backend_mut().push_loopback_samples(&[0; 8]);
+    engine.backend_mut().push_loopback_samples(&[0; 2]);
     let hysteresis_1 = engine
         .process_block(&primary)
         .expect("first silent block stays mixing");
@@ -105,7 +105,7 @@ fn silent_bypass_passes_16_24_and_32_bit_samples_bit_exact_after_hysteresis() {
     );
 
     engine.backend_mut().clear_rendered_samples();
-    engine.backend_mut().push_loopback_samples(&[0; 8]);
+    engine.backend_mut().push_loopback_samples(&[0; 2]);
     let bypass_state = engine
         .process_block(&primary)
         .expect("second silent block enters bypass");

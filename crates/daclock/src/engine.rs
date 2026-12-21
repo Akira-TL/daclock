@@ -2,7 +2,7 @@ use daclock_ipc::{GainConfig, OperatingMode, SignalPathState, StreamFormat};
 use thiserror::Error;
 
 use crate::backend::{AudioBackend, BackendError};
-use crate::dsp::{LoopbackResampler, SoftLimiterMixer};
+use crate::dsp::{LoopbackResampler, ResamplerError, SoftLimiterMixer};
 
 const DEFAULT_SCRATCH_SAMPLES: usize = 4096;
 const DEFAULT_CHANNELS: u16 = 2;
@@ -37,6 +37,8 @@ pub struct NegotiatedRate {
 pub enum EngineError {
     #[error("backend error: {0}")]
     Backend(#[from] BackendError),
+    #[error("resampler error: {0}")]
+    Resampler(#[from] ResamplerError),
     #[error("invalid stream format")]
     InvalidStreamFormat,
     #[error("invalid gain configuration")]
@@ -50,6 +52,26 @@ enum ModeOverride {
     Auto,
     FocusExclusive,
     GamingBypass,
+}
+
+struct ScratchBuffers {
+    loopback: Box<[i32]>,
+    resampled: Box<[i32]>,
+    mixed: Box<[i32]>,
+}
+
+impl ScratchBuffers {
+    fn new(size: usize) -> Self {
+        Self {
+            loopback: vec![0; size].into_boxed_slice(),
+            resampled: vec![0; size].into_boxed_slice(),
+            mixed: vec![0; size].into_boxed_slice(),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        self.loopback.len()
+    }
 }
 
 pub struct DacLockEngine<B: AudioBackend> {
@@ -68,9 +90,7 @@ pub struct DacLockEngine<B: AudioBackend> {
     system_is_silent: bool,
     resampler: LoopbackResampler,
     mixer: SoftLimiterMixer,
-    loopback_scratch: Vec<i32>,
-    resampled_scratch: Vec<i32>,
-    mix_scratch: Vec<i32>,
+    scratch: ScratchBuffers,
 }
 
 impl<B: AudioBackend> DacLockEngine<B> {
@@ -92,7 +112,7 @@ impl<B: AudioBackend> DacLockEngine<B> {
             SYSTEM_LOOPBACK_RATE_HZ,
             initial_rate,
             usize::from(DEFAULT_CHANNELS),
-        );
+        )?;
         Ok(Self {
             backend,
             config,
@@ -109,9 +129,7 @@ impl<B: AudioBackend> DacLockEngine<B> {
             system_is_silent: true,
             resampler,
             mixer: SoftLimiterMixer::default(),
-            loopback_scratch: vec![0; DEFAULT_SCRATCH_SAMPLES],
-            resampled_scratch: vec![0; DEFAULT_SCRATCH_SAMPLES],
-            mix_scratch: vec![0; DEFAULT_SCRATCH_SAMPLES],
+            scratch: ScratchBuffers::new(DEFAULT_SCRATCH_SAMPLES),
         })
     }
 
@@ -175,18 +193,19 @@ impl<B: AudioBackend> DacLockEngine<B> {
         let negotiated = self.negotiate_sample_rate(format.sample_rate_hz)?;
         let need_reopen = self.hardware_sample_rate_hz != negotiated.hardware_sample_rate_hz
             || self.hardware_channels != format.channels;
-        if need_reopen && self.mode_override != ModeOverride::GamingBypass {
-            self.backend
-                .open_exclusive(negotiated.hardware_sample_rate_hz, format.channels)?;
-        }
         if need_reopen {
+            let next_resampler = LoopbackResampler::new(
+                SYSTEM_LOOPBACK_RATE_HZ,
+                negotiated.hardware_sample_rate_hz,
+                usize::from(format.channels),
+            )?;
+            if self.mode_override != ModeOverride::GamingBypass {
+                self.backend
+                    .open_exclusive(negotiated.hardware_sample_rate_hz, format.channels)?;
+            }
             self.hardware_sample_rate_hz = negotiated.hardware_sample_rate_hz;
             self.hardware_channels = format.channels;
-            self.resampler = LoopbackResampler::new(
-                SYSTEM_LOOPBACK_RATE_HZ,
-                self.hardware_sample_rate_hz,
-                usize::from(self.hardware_channels),
-            );
+            self.resampler = next_resampler;
         }
         self.source_format = Some(format);
         self.integer_downsampled = negotiated.integer_downsampled;
@@ -221,7 +240,8 @@ impl<B: AudioBackend> DacLockEngine<B> {
                     self.resume_from_gaming_bypass()?;
                 }
                 self.mode_override = ModeOverride::Auto;
-                self.operating_mode = if self.system_is_silent {
+                self.operating_mode = if self.system_is_silent && self.mixer.is_ducking_recovered()
+                {
                     OperatingMode::SilentBypassBitPerfect
                 } else {
                     OperatingMode::SoftLimitedMixing
@@ -257,6 +277,9 @@ impl<B: AudioBackend> DacLockEngine<B> {
         self.integer_downsampled = false;
         self.client_connected = false;
         self.paused = false;
+        if self.mode_override == ModeOverride::FocusExclusive {
+            self.mode_override = ModeOverride::Auto;
+        }
         if self.mode_override != ModeOverride::GamingBypass {
             self.operating_mode = OperatingMode::SoftLimitedMixing;
         }
@@ -273,7 +296,7 @@ impl<B: AudioBackend> DacLockEngine<B> {
 
     fn update_silence_state(&mut self, loopback_len: usize) {
         let threshold = self.config.silence_threshold.unsigned_abs();
-        let active = self.loopback_scratch[..loopback_len]
+        let active = self.scratch.loopback[..loopback_len]
             .iter()
             .any(|&sample| sample.unsigned_abs() > threshold);
         if active {
@@ -287,6 +310,62 @@ impl<B: AudioBackend> DacLockEngine<B> {
         }
     }
 
+    fn process_chunk(&mut self, chunk: &[i32]) -> Result<(), EngineError> {
+        let chunk_len = chunk.len();
+        if self.mode_override == ModeOverride::FocusExclusive {
+            self.operating_mode = OperatingMode::FocusExclusive;
+            if self.client_connected && !self.paused {
+                self.backend.write_exclusive_samples(chunk)?;
+            } else {
+                self.scratch.mixed[..chunk_len].fill(0);
+                self.backend
+                    .write_exclusive_samples(&self.scratch.mixed[..chunk_len])?;
+            }
+            return Ok(());
+        }
+
+        let want_loopback = self
+            .resampler
+            .required_input_samples(chunk_len)
+            .min(self.scratch.capacity());
+        let read = self
+            .backend
+            .read_system_loopback(&mut self.scratch.loopback[..want_loopback]);
+        self.update_silence_state(read);
+
+        if !self.client_connected || self.paused {
+            self.operating_mode = OperatingMode::SoftLimitedMixing;
+            self.resampler.push_and_pull(
+                &self.scratch.loopback[..read],
+                &mut self.scratch.resampled[..chunk_len],
+            )?;
+            self.backend
+                .write_exclusive_samples(&self.scratch.resampled[..chunk_len])?;
+            return Ok(());
+        }
+
+        if self.system_is_silent && self.mixer.is_ducking_recovered() {
+            self.operating_mode = OperatingMode::SilentBypassBitPerfect;
+            self.backend.write_exclusive_samples(chunk)?;
+            return Ok(());
+        }
+
+        self.operating_mode = OperatingMode::SoftLimitedMixing;
+        self.resampler.push_and_pull(
+            &self.scratch.loopback[..read],
+            &mut self.scratch.resampled[..chunk_len],
+        )?;
+        self.mixer.mix_block(
+            chunk,
+            &self.scratch.resampled[..chunk_len],
+            !self.system_is_silent,
+            &mut self.scratch.mixed[..chunk_len],
+        );
+        self.backend
+            .write_exclusive_samples(&self.scratch.mixed[..chunk_len])?;
+        Ok(())
+    }
+
     pub fn process_block(
         &mut self,
         primary_samples: &[i32],
@@ -295,58 +374,9 @@ impl<B: AudioBackend> DacLockEngine<B> {
             self.operating_mode = OperatingMode::GamingBypass;
             return Ok(self.signal_path());
         }
-
-        let scratch_cap = self.loopback_scratch.len();
+        let scratch_cap = self.scratch.capacity();
         for chunk in primary_samples.chunks(scratch_cap) {
-            let chunk_len = chunk.len();
-            if self.mode_override == ModeOverride::FocusExclusive {
-                self.operating_mode = OperatingMode::FocusExclusive;
-                if self.client_connected && !self.paused {
-                    self.backend.write_exclusive_samples(chunk)?;
-                } else {
-                    self.mix_scratch[..chunk_len].fill(0);
-                    self.backend
-                        .write_exclusive_samples(&self.mix_scratch[..chunk_len])?;
-                }
-                continue;
-            }
-
-            self.loopback_scratch[..chunk_len].fill(0);
-            let read = self
-                .backend
-                .read_system_loopback(&mut self.loopback_scratch[..chunk_len]);
-            self.update_silence_state(read);
-
-            if !self.client_connected || self.paused {
-                self.operating_mode = OperatingMode::SoftLimitedMixing;
-                self.resampler.push_and_pull(
-                    &self.loopback_scratch[..chunk_len],
-                    &mut self.resampled_scratch[..chunk_len],
-                );
-                self.backend
-                    .write_exclusive_samples(&self.resampled_scratch[..chunk_len])?;
-                continue;
-            }
-
-            if self.system_is_silent {
-                self.operating_mode = OperatingMode::SilentBypassBitPerfect;
-                self.backend.write_exclusive_samples(chunk)?;
-                continue;
-            }
-
-            self.operating_mode = OperatingMode::SoftLimitedMixing;
-            self.resampler.push_and_pull(
-                &self.loopback_scratch[..chunk_len],
-                &mut self.resampled_scratch[..chunk_len],
-            );
-            self.mixer.mix_block(
-                chunk,
-                &self.resampled_scratch[..chunk_len],
-                !self.system_is_silent,
-                &mut self.mix_scratch[..chunk_len],
-            );
-            self.backend
-                .write_exclusive_samples(&self.mix_scratch[..chunk_len])?;
+            self.process_chunk(chunk)?;
         }
         Ok(self.signal_path())
     }
