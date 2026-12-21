@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,36 +139,41 @@ fn validate_response(response: &ControlResponse) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-pub fn encode_request_line(request: &ControlRequest) -> Result<String, ProtocolError> {
-    validate_request(request)?;
-    let mut line = serde_json::to_string(request)?;
+fn encode_line<T: Serialize>(
+    value: &T,
+    validate: fn(&T) -> Result<(), ProtocolError>,
+) -> Result<String, ProtocolError> {
+    validate(value)?;
+    let mut line = serde_json::to_string(value)?;
     line.push('\n');
     Ok(line)
+}
+
+fn decode_line<T: DeserializeOwned>(
+    line: &str,
+    validate: fn(&T) -> Result<(), ProtocolError>,
+) -> Result<T, ProtocolError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::EmptyFrame);
+    }
+    let value: T = serde_json::from_str(trimmed)?;
+    validate(&value)?;
+    Ok(value)
+}
+
+pub fn encode_request_line(request: &ControlRequest) -> Result<String, ProtocolError> {
+    encode_line(request, validate_request)
 }
 
 pub fn decode_request_line(line: &str) -> Result<ControlRequest, ProtocolError> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Err(ProtocolError::EmptyFrame);
-    }
-    let request: ControlRequest = serde_json::from_str(trimmed)?;
-    validate_request(&request)?;
-    Ok(request)
+    decode_line(line, validate_request)
 }
 
 pub fn encode_response_line(response: &ControlResponse) -> Result<String, ProtocolError> {
-    validate_response(response)?;
-    let mut line = serde_json::to_string(response)?;
-    line.push('\n');
-    Ok(line)
+    encode_line(response, validate_response)
 }
 
 pub fn decode_response_line(line: &str) -> Result<ControlResponse, ProtocolError> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Err(ProtocolError::EmptyFrame);
-    }
-    let response: ControlResponse = serde_json::from_str(trimmed)?;
-    validate_response(&response)?;
-    Ok(response)
+    decode_line(line, validate_response)
 }

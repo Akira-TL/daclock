@@ -28,14 +28,16 @@
 
 | 偏移范围 | 缓存行归属 | 字段与类型 | 读写归属与内存序说明 |
 | --- | --- | --- | --- |
-| `0..64` | Cache Line 0（元数据与纪元） | `magic: u32`（`0x4441434C`）、`version: u32`（`1`）、`capacity_samples: u32`、`channels: u32`、`sample_rate_hz: u32`、`bit_depth: u32`（`16/24/32`）、`generation: AtomicU64`、`reset_index: AtomicU64` | 仅生产者写；切歌重置时先写格式与 `reset_index`，最后对 `generation` 执行 `Release` 递增；消费者以 `Acquire` 读取 `generation`。 |
+| `0..64` | Cache Line 0（元数据与纪元） | `magic: u32`（`0x4441434C`）、`version: u32`（`1`）、`capacity_samples: u32`、`channels: u32`、`sample_rate_hz: u32`、`bit_depth: u32`（`16/24/32`）、`meta_seq: AtomicU64`、`reset_index: AtomicU64` | 仅生产者写；采用奇偶 Seqlock 序列号（偶数稳定态，`generation = meta_seq >> 1`，初始 `meta_seq = 2`；奇数表示正在更新格式与 `reset_index`）。 |
 | `64..128` | Cache Line 1（生产者写指针） | `write_index: AtomicU64` | 仅生产者写（`Release` 发布新写入样本），消费者以 `Acquire` 读取。 |
 | `128..192` | Cache Line 2（消费者读指针） | `read_index: AtomicU64` | 仅消费者写（`Release` 释放已读槽位或快进至 `reset_index`），生产者以 `Acquire` 读取。 |
 | `192..` | 样本数据区 | `[AtomicI32; capacity_samples]` | 以 `i32` 整数容器无损携带 `16 / 24 / 32-bit` 原始 PCM 采样，静音旁路直通时按位无损传输，不经过有损浮点转换。 |
 
-### 纪元号无锁清空机制
+### 纪元号无锁清空与防跨纪元混读机制
 
-切歌或跳转时，生产者调用 `reset_generation(next_format)` 记录当前 `write_index` 到 `reset_index` 并原子递增 `generation`，不直接修改 `read_index`。消费者在下一次读取时以 `Acquire` 检测到 `generation` 变化，自行将 `read_index` 快进至 `reset_index`，丢弃所有旧纪元未读样本并切换至新流格式，彻底消除双写竞态与旧帧串音。
+切歌或跳转时，生产者调用 `reset_generation(next_format)`：先将 `meta_seq` 置为奇数，随后写入新格式字段与当前 `write_index` 到 `reset_index`，最后将 `meta_seq` 以 `Release` 语义置为下一个偶数（新 `generation = meta_seq >> 1`），全程不修改 `read_index`。
+
+消费者每次读取时先通过 Seqlock 循环获取一致的 `(meta_seq, format, reset_index)` 快照；若纪元递增则自行将 `read_index` 快进至 `reset_index` 丢弃旧帧；完成样本读取后执行 `Acquire` 内存屏障并复核 `meta_seq`——若读取期间发生并发切歌，丢弃本次脏读并重试，从根源上防止元数据撕裂与跨纪元旧帧串音。
 
 ### 原始共享内存挂载前置条件（`init_raw_region` / `from_raw_parts`）
 

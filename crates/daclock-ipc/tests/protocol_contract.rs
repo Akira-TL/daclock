@@ -5,7 +5,7 @@ use daclock_ipc::{
 };
 
 #[test]
-fn request_frames_round_trip_with_newline_delimiter() {
+fn request_frames_round_trip_all_variants_and_modes() {
     let requests = [
         ControlRequest::Hello {
             protocol_version: 1,
@@ -22,7 +22,16 @@ fn request_frames_round_trip_with_newline_delimiter() {
         ControlRequest::Pause,
         ControlRequest::Flush { generation: 8 },
         ControlRequest::SetMode {
+            mode: OperatingMode::SilentBypassBitPerfect,
+        },
+        ControlRequest::SetMode {
+            mode: OperatingMode::SoftLimitedMixing,
+        },
+        ControlRequest::SetMode {
             mode: OperatingMode::FocusExclusive,
+        },
+        ControlRequest::SetMode {
+            mode: OperatingMode::GamingBypass,
         },
         ControlRequest::SetGainAndDucking {
             config: GainConfig {
@@ -81,16 +90,25 @@ fn response_frames_round_trip_signal_path_and_error() {
 }
 
 #[test]
-fn rejects_empty_malformed_and_zero_rate_frames() {
+fn rejects_empty_malformed_zero_rate_and_non_finite_frames() {
     assert!(matches!(
         decode_request_line("   \n"),
+        Err(ProtocolError::EmptyFrame)
+    ));
+    assert!(matches!(
+        decode_response_line("\t\n"),
         Err(ProtocolError::EmptyFrame)
     ));
     assert!(matches!(
         decode_request_line("{\"type\":\"unknown\"}\n"),
         Err(ProtocolError::Json(_))
     ));
-    let invalid = ControlRequest::ConfigureStream {
+    assert!(matches!(
+        decode_response_line("{\"type\":\"bad_resp\"}\n"),
+        Err(ProtocolError::Json(_))
+    ));
+
+    let invalid_format = ControlRequest::ConfigureStream {
         format: StreamFormat {
             sample_rate_hz: 0,
             bit_depth: BitDepth::Pcm16,
@@ -99,9 +117,23 @@ fn rejects_empty_malformed_and_zero_rate_frames() {
         generation: 1,
     };
     assert!(matches!(
-        encode_request_line(&invalid),
+        encode_request_line(&invalid_format),
         Err(ProtocolError::InvalidStreamFormat { .. })
     ));
+
+    let invalid_gain = ControlRequest::SetGainAndDucking {
+        config: GainConfig {
+            primary_gain_db: f32::NAN,
+            system_gain_db: 0.0,
+            ducking_enabled: false,
+            ducking_attenuation_db: -6.0,
+        },
+    };
+    assert!(matches!(
+        encode_request_line(&invalid_gain),
+        Err(ProtocolError::InvalidGainConfig)
+    ));
+
     let raw_zero_channels = concat!(
         r#"{"type":"configure_stream","#,
         r#""format":{"sample_rate_hz":48000,"bit_depth":"pcm24","channels":0},"#,
@@ -109,6 +141,17 @@ fn rejects_empty_malformed_and_zero_rate_frames() {
     );
     assert!(matches!(
         decode_request_line(raw_zero_channels),
+        Err(ProtocolError::InvalidStreamFormat { .. })
+    ));
+
+    let raw_bad_resp_format = concat!(
+        r#"{"type":"signal_path","state":{"#,
+        r#""source_format":{"sample_rate_hz":0,"bit_depth":"pcm16","channels":2},"#,
+        r#""hardware_sample_rate_hz":48000,"integer_downsampled":false,"#,
+        r#""operating_mode":"soft_limited_mixing","client_connected":true,"generation":1}}"#
+    );
+    assert!(matches!(
+        decode_response_line(raw_bad_resp_format),
         Err(ProtocolError::InvalidStreamFormat { .. })
     ));
 }

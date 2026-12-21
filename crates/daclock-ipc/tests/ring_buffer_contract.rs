@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use daclock_ipc::{
@@ -51,10 +53,11 @@ fn preserves_16_24_and_32_bit_integer_samples_bit_exact() {
         let outcome = consumer.read(&mut output);
         assert_eq!(
             outcome,
-            ReadOutcome::Samples {
+            ReadOutcome {
                 read: input.len(),
                 generation: 1,
                 format,
+                generation_changed: false,
             }
         );
         assert_eq!(output, input);
@@ -81,10 +84,11 @@ fn generation_reset_discards_stale_samples_and_switches_format() {
     let outcome = consumer.read(&mut out);
     assert_eq!(
         outcome,
-        ReadOutcome::GenerationChanged {
+        ReadOutcome {
+            read: fresh_samples.len(),
             generation: 2,
             format: next,
-            read: fresh_samples.len(),
+            generation_changed: true,
         }
     );
     assert_eq!(&out[..fresh_samples.len()], &fresh_samples);
@@ -124,25 +128,93 @@ fn concurrent_spsc_transfer_preserves_order_across_many_wraparounds() {
     let mut expected_val: i32 = 1;
     let mut buf = [0i32; 53];
     while received < total_samples {
-        match consumer.read(&mut buf) {
-            ReadOutcome::Samples { read, .. } | ReadOutcome::GenerationChanged { read, .. } => {
-                if read == 0 {
-                    thread::yield_now();
-                    continue;
-                }
-                for &sample in &buf[..read] {
-                    assert_eq!(sample, expected_val);
-                    expected_val = expected_val.wrapping_add(1);
-                }
-                received += read;
-            }
+        let outcome = consumer.read(&mut buf);
+        if outcome.read == 0 {
+            thread::yield_now();
+            continue;
         }
+        assert!(!outcome.generation_changed);
+        for &sample in &buf[..outcome.read] {
+            assert_eq!(sample, expected_val);
+            expected_val = expected_val.wrapping_add(1);
+        }
+        received += outcome.read;
     }
 
     producer_thread
         .join()
         .expect("producer thread should finish");
     assert_eq!(received, total_samples);
+}
+
+#[test]
+fn concurrent_generation_resets_never_mix_stale_and_fresh_samples() {
+    let rates = [44_100u32, 48_000, 96_000, 192_000, 384_000];
+    let depths = [BitDepth::Pcm16, BitDepth::Pcm24, BitDepth::Pcm32];
+    let ring = SharedRingBuffer::allocate(128, format_pcm(rates[0], depths[0]))
+        .expect("ring should allocate");
+    let (mut producer, mut consumer) = ring.split();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_flag = Arc::clone(&done);
+
+    let total_generations: u64 = 40;
+    let producer_thread = thread::spawn(move || {
+        for gen_idx in 1..=total_generations {
+            if gen_idx > 1 {
+                let fmt = format_pcm(
+                    rates[(gen_idx as usize) % rates.len()],
+                    depths[(gen_idx as usize) % depths.len()],
+                );
+                let actual_gen = producer
+                    .reset_generation(fmt)
+                    .expect("reset generation should succeed");
+                assert_eq!(actual_gen, gen_idx);
+            }
+            let tag = (gen_idx as i32) << 16;
+            for step in 0..48i32 {
+                let batch = [tag | step; 4];
+                let _ = producer.write(&batch);
+                if step % 8 == 0 {
+                    thread::yield_now();
+                }
+            }
+        }
+        done_flag.store(true, Ordering::Release);
+    });
+
+    let mut last_seen_gen = 1u64;
+    let mut final_gen_samples = 0usize;
+    let mut buf = [0i32; 16];
+    loop {
+        let outcome = consumer.read(&mut buf);
+        assert!(outcome.generation >= last_seen_gen);
+        last_seen_gen = outcome.generation;
+        let expected_rate = rates[(outcome.generation as usize) % rates.len()];
+        let expected_depth = depths[(outcome.generation as usize) % depths.len()];
+        if outcome.generation > 1 {
+            assert_eq!(outcome.format.sample_rate_hz, expected_rate);
+            assert_eq!(outcome.format.bit_depth, expected_depth);
+        }
+        for &sample in &buf[..outcome.read] {
+            let sample_gen = (sample >> 16) as u64;
+            assert_eq!(sample_gen, outcome.generation);
+        }
+        if outcome.generation == total_generations {
+            final_gen_samples += outcome.read;
+        }
+        if done.load(Ordering::Acquire) && outcome.read == 0 && last_seen_gen == total_generations {
+            break;
+        }
+        if outcome.read == 0 {
+            thread::yield_now();
+        }
+    }
+
+    producer_thread
+        .join()
+        .expect("producer thread should finish");
+    assert_eq!(last_seen_gen, total_generations);
+    assert!(final_gen_samples > 0);
 }
 
 #[test]
@@ -178,10 +250,11 @@ fn raw_shared_memory_attach_validates_alignment_header_and_transfers() {
         let mut out = [0i32; 3];
         assert_eq!(
             consumer.read(&mut out),
-            ReadOutcome::Samples {
+            ReadOutcome {
                 read: 3,
                 generation: 1,
                 format,
+                generation_changed: false,
             }
         );
         assert_eq!(out, payload);

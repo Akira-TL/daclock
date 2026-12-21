@@ -1,8 +1,9 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::hint::spin_loop;
 use std::mem::{align_of, size_of};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering, fence};
 
 use thiserror::Error;
 
@@ -12,6 +13,7 @@ pub const RING_MAGIC: u32 = 0x4441_434C;
 pub const RING_VERSION: u32 = 1;
 pub const RING_HEADER_BYTES: usize = 192;
 const CACHE_LINE_ALIGN: usize = 64;
+const INITIAL_META_SEQ: u64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RingLayout {
@@ -38,17 +40,11 @@ impl RingLayout {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReadOutcome {
-    Samples {
-        read: usize,
-        generation: u64,
-        format: StreamFormat,
-    },
-    GenerationChanged {
-        generation: u64,
-        format: StreamFormat,
-        read: usize,
-    },
+pub struct ReadOutcome {
+    pub read: usize,
+    pub generation: u64,
+    pub format: StreamFormat,
+    pub generation_changed: bool,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -73,7 +69,7 @@ struct MetaLine {
     channels: AtomicU32,
     sample_rate_hz: AtomicU32,
     bit_depth: AtomicU32,
-    generation: AtomicU64,
+    meta_seq: AtomicU64,
     reset_index: AtomicU64,
     _pad: [u8; 24],
 }
@@ -103,6 +99,14 @@ const _: () = assert!(size_of::<ConsumerLine>() == CACHE_LINE_ALIGN);
 const _: () = assert!(size_of::<RingHeader>() == RING_HEADER_BYTES);
 const _: () = assert!(align_of::<RingHeader>() == CACHE_LINE_ALIGN);
 
+#[derive(Clone, Copy)]
+struct MetaSnapshot {
+    seq: u64,
+    generation: u64,
+    format: StreamFormat,
+    reset_index: u64,
+}
+
 fn encode_bit_depth(bit_depth: BitDepth) -> u32 {
     match bit_depth {
         BitDepth::Pcm16 => 16,
@@ -120,28 +124,19 @@ fn decode_bit_depth(raw: u32) -> Option<BitDepth> {
     }
 }
 
-fn validate_raw_region(ptr: *mut u8, len: usize) -> Result<(), RingError> {
-    if ptr.is_null() || !(ptr as usize).is_multiple_of(CACHE_LINE_ALIGN) {
-        return Err(RingError::UnalignedPointer);
-    }
-    if len < RING_HEADER_BYTES {
-        return Err(RingError::RegionTooSmall {
-            expected: RING_HEADER_BYTES,
-            actual: len,
-        });
-    }
-    Ok(())
-}
-
-fn header_ref<'a>(base: *mut u8) -> &'a RingHeader {
-    unsafe { &*(base as *const RingHeader) }
-}
-
-fn data_slots<'a>(base: *mut u8, capacity: usize) -> &'a [AtomicI32] {
-    unsafe {
-        let data_ptr = base.add(RING_HEADER_BYTES) as *const AtomicI32;
-        std::slice::from_raw_parts(data_ptr, capacity)
-    }
+fn write_header_format(header: &RingHeader, format: StreamFormat) {
+    header
+        .meta
+        .channels
+        .store(u32::from(format.channels), Ordering::Relaxed);
+    header
+        .meta
+        .sample_rate_hz
+        .store(format.sample_rate_hz, Ordering::Relaxed);
+    header
+        .meta
+        .bit_depth
+        .store(encode_bit_depth(format.bit_depth), Ordering::Relaxed);
 }
 
 fn read_header_format(header: &RingHeader) -> Result<StreamFormat, RingError> {
@@ -156,6 +151,46 @@ fn read_header_format(header: &RingHeader) -> Result<StreamFormat, RingError> {
         channels,
     };
     format.validate().map_err(|_| RingError::InvalidHeader)
+}
+
+fn read_stable_meta(header: &RingHeader) -> Result<MetaSnapshot, RingError> {
+    loop {
+        let seq1 = header.meta.meta_seq.load(Ordering::Acquire);
+        if seq1 < INITIAL_META_SEQ || (seq1 & 1) == 1 {
+            if seq1 < INITIAL_META_SEQ {
+                return Err(RingError::InvalidHeader);
+            }
+            spin_loop();
+            continue;
+        }
+        let format_res = read_header_format(header);
+        let reset_index = header.meta.reset_index.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        let seq2 = header.meta.meta_seq.load(Ordering::Relaxed);
+        if seq1 == seq2 {
+            let format = format_res?;
+            return Ok(MetaSnapshot {
+                seq: seq1,
+                generation: seq1 >> 1,
+                format,
+                reset_index,
+            });
+        }
+        spin_loop();
+    }
+}
+
+fn validate_raw_region(ptr: *mut u8, len: usize) -> Result<(), RingError> {
+    if ptr.is_null() || !(ptr as usize).is_multiple_of(CACHE_LINE_ALIGN) {
+        return Err(RingError::UnalignedPointer);
+    }
+    if len < RING_HEADER_BYTES {
+        return Err(RingError::RegionTooSmall {
+            expected: RING_HEADER_BYTES,
+            actual: len,
+        });
+    }
+    Ok(())
 }
 
 pub unsafe fn init_raw_region(
@@ -180,28 +215,20 @@ pub unsafe fn init_raw_region(
     unsafe {
         std::ptr::write_bytes(ptr, 0, layout.total_bytes);
     }
-    let header = header_ref(ptr);
+    let header = unsafe { &*(ptr as *const RingHeader) };
     header.meta.version.store(RING_VERSION, Ordering::Relaxed);
     header
         .meta
         .capacity_samples
         .store(capacity_u32, Ordering::Relaxed);
-    header
-        .meta
-        .channels
-        .store(u32::from(format.channels), Ordering::Relaxed);
-    header
-        .meta
-        .sample_rate_hz
-        .store(format.sample_rate_hz, Ordering::Relaxed);
-    header
-        .meta
-        .bit_depth
-        .store(encode_bit_depth(format.bit_depth), Ordering::Relaxed);
+    write_header_format(header, format);
     header.meta.reset_index.store(0, Ordering::Relaxed);
     header.producer.write_index.store(0, Ordering::Relaxed);
     header.consumer.read_index.store(0, Ordering::Relaxed);
-    header.meta.generation.store(1, Ordering::Relaxed);
+    header
+        .meta
+        .meta_seq
+        .store(INITIAL_META_SEQ, Ordering::Relaxed);
     header.meta.magic.store(RING_MAGIC, Ordering::Release);
     Ok(layout)
 }
@@ -211,7 +238,7 @@ pub unsafe fn validate_existing_raw_region(
     len: usize,
 ) -> Result<RingLayout, RingError> {
     validate_raw_region(ptr, len)?;
-    let header = header_ref(ptr);
+    let header = unsafe { &*(ptr as *const RingHeader) };
     if header.meta.magic.load(Ordering::Acquire) != RING_MAGIC {
         return Err(RingError::InvalidHeader);
     }
@@ -226,7 +253,7 @@ pub unsafe fn validate_existing_raw_region(
             actual: len,
         });
     }
-    let _ = read_header_format(header)?;
+    let _ = read_stable_meta(header)?;
     Ok(layout)
 }
 
@@ -242,6 +269,48 @@ impl Drop for OwnedBacking {
     fn drop(&mut self) {
         unsafe {
             dealloc(self.ptr.as_ptr(), self.alloc_layout);
+        }
+    }
+}
+
+struct RingRegion {
+    _backing: Option<Arc<OwnedBacking>>,
+    base_ptr: *mut u8,
+    capacity_samples: usize,
+    mask: usize,
+}
+
+unsafe impl Send for RingRegion {}
+
+impl RingRegion {
+    fn from_owned(backing: Arc<OwnedBacking>, capacity_samples: usize) -> Self {
+        let base_ptr = backing.ptr.as_ptr();
+        Self {
+            _backing: Some(backing),
+            base_ptr,
+            capacity_samples,
+            mask: capacity_samples - 1,
+        }
+    }
+
+    unsafe fn from_raw(ptr: *mut u8, len: usize) -> Result<Self, RingError> {
+        let layout = unsafe { validate_existing_raw_region(ptr, len)? };
+        Ok(Self {
+            _backing: None,
+            base_ptr: ptr,
+            capacity_samples: layout.capacity_samples,
+            mask: layout.capacity_samples - 1,
+        })
+    }
+
+    fn header(&self) -> &RingHeader {
+        unsafe { &*(self.base_ptr as *const RingHeader) }
+    }
+
+    fn data_slots(&self) -> &[AtomicI32] {
+        unsafe {
+            let data_ptr = self.base_ptr.add(RING_HEADER_BYTES) as *const AtomicI32;
+            std::slice::from_raw_parts(data_ptr, self.capacity_samples)
         }
     }
 }
@@ -269,75 +338,57 @@ impl SharedRingBuffer {
     }
 
     pub fn split(self) -> (RingProducer, RingConsumer) {
-        let header = header_ref(self.backing.ptr.as_ptr());
-        let initial_format =
-            read_header_format(header).expect("initialized ring header must hold valid format");
-        let initial_generation = header.meta.generation.load(Ordering::Acquire);
+        let producer_region =
+            RingRegion::from_owned(Arc::clone(&self.backing), self.capacity_samples);
+        let consumer_region = RingRegion::from_owned(self.backing, self.capacity_samples);
+        let initial = read_stable_meta(consumer_region.header())
+            .expect("initialized ring header must hold valid metadata");
         let producer = RingProducer {
-            _backing: Some(Arc::clone(&self.backing)),
-            base_ptr: self.backing.ptr.as_ptr(),
-            capacity_samples: self.capacity_samples,
-            mask: self.capacity_samples - 1,
+            region: producer_region,
         };
         let consumer = RingConsumer {
-            _backing: Some(self.backing),
-            base_ptr: producer.base_ptr,
-            capacity_samples: self.capacity_samples,
-            mask: self.capacity_samples - 1,
-            local_generation: initial_generation,
-            local_format: initial_format,
+            region: consumer_region,
+            local_generation: initial.generation,
+            local_format: initial.format,
         };
         (producer, consumer)
     }
 }
 
 pub struct RingProducer {
-    _backing: Option<Arc<OwnedBacking>>,
-    base_ptr: *mut u8,
-    capacity_samples: usize,
-    mask: usize,
+    region: RingRegion,
 }
-
-unsafe impl Send for RingProducer {}
 
 impl RingProducer {
     pub unsafe fn from_raw_parts(ptr: *mut u8, len: usize) -> Result<Self, RingError> {
-        let layout = unsafe { validate_existing_raw_region(ptr, len)? };
-        Ok(Self {
-            _backing: None,
-            base_ptr: ptr,
-            capacity_samples: layout.capacity_samples,
-            mask: layout.capacity_samples - 1,
-        })
+        let region = unsafe { RingRegion::from_raw(ptr, len)? };
+        Ok(Self { region })
     }
 
     pub fn capacity_samples(&self) -> usize {
-        self.capacity_samples
+        self.region.capacity_samples
     }
 
     pub fn generation(&self) -> u64 {
-        header_ref(self.base_ptr)
-            .meta
-            .generation
-            .load(Ordering::Relaxed)
+        self.region.header().meta.meta_seq.load(Ordering::Relaxed) >> 1
     }
 
     pub fn write(&mut self, samples: &[i32]) -> usize {
         if samples.is_empty() {
             return 0;
         }
-        let header = header_ref(self.base_ptr);
+        let header = self.region.header();
         let write_idx = header.producer.write_index.load(Ordering::Relaxed);
         let read_idx = header.consumer.read_index.load(Ordering::Acquire);
         let used = write_idx.saturating_sub(read_idx) as usize;
-        let free = self.capacity_samples.saturating_sub(used);
+        let free = self.region.capacity_samples.saturating_sub(used);
         let to_write = free.min(samples.len());
         if to_write == 0 {
             return 0;
         }
-        let slots = data_slots(self.base_ptr, self.capacity_samples);
+        let slots = self.region.data_slots();
         for (offset, &sample) in samples[..to_write].iter().enumerate() {
-            let slot_idx = ((write_idx as usize).wrapping_add(offset)) & self.mask;
+            let slot_idx = ((write_idx as usize).wrapping_add(offset)) & self.region.mask;
             slots[slot_idx].store(sample, Ordering::Relaxed);
         }
         header
@@ -351,50 +402,36 @@ impl RingProducer {
         next_format
             .validate()
             .map_err(|_| RingError::InvalidStreamFormat)?;
-        let header = header_ref(self.base_ptr);
+        let header = self.region.header();
         let write_idx = header.producer.write_index.load(Ordering::Relaxed);
+        let seq = header.meta.meta_seq.load(Ordering::Relaxed);
         header
             .meta
-            .channels
-            .store(u32::from(next_format.channels), Ordering::Relaxed);
-        header
-            .meta
-            .sample_rate_hz
-            .store(next_format.sample_rate_hz, Ordering::Relaxed);
-        header
-            .meta
-            .bit_depth
-            .store(encode_bit_depth(next_format.bit_depth), Ordering::Relaxed);
+            .meta_seq
+            .store(seq.wrapping_add(1), Ordering::Release);
+        fence(Ordering::Release);
+        write_header_format(header, next_format);
         header.meta.reset_index.store(write_idx, Ordering::Relaxed);
-        let prev = header.meta.generation.fetch_add(1, Ordering::Release);
-        Ok(prev.wrapping_add(1))
+        let next_seq = seq.wrapping_add(2);
+        header.meta.meta_seq.store(next_seq, Ordering::Release);
+        Ok(next_seq >> 1)
     }
 }
 
 pub struct RingConsumer {
-    _backing: Option<Arc<OwnedBacking>>,
-    base_ptr: *mut u8,
-    capacity_samples: usize,
-    mask: usize,
+    region: RingRegion,
     local_generation: u64,
     local_format: StreamFormat,
 }
 
-unsafe impl Send for RingConsumer {}
-
 impl RingConsumer {
     pub unsafe fn from_raw_parts(ptr: *mut u8, len: usize) -> Result<Self, RingError> {
-        let layout = unsafe { validate_existing_raw_region(ptr, len)? };
-        let header = header_ref(ptr);
-        let initial_format = read_header_format(header)?;
-        let initial_generation = header.meta.generation.load(Ordering::Acquire);
+        let region = unsafe { RingRegion::from_raw(ptr, len)? };
+        let initial = read_stable_meta(region.header())?;
         Ok(Self {
-            _backing: None,
-            base_ptr: ptr,
-            capacity_samples: layout.capacity_samples,
-            mask: layout.capacity_samples - 1,
-            local_generation: initial_generation,
-            local_format: initial_format,
+            region,
+            local_generation: initial.generation,
+            local_format: initial.format,
         })
     }
 
@@ -407,54 +444,55 @@ impl RingConsumer {
     }
 
     pub fn read(&mut self, output: &mut [i32]) -> ReadOutcome {
-        let header = header_ref(self.base_ptr);
-        let current_gen = header.meta.generation.load(Ordering::Acquire);
+        let header = self.region.header();
         let mut generation_changed = false;
-        let mut read_idx = header.consumer.read_index.load(Ordering::Relaxed);
 
-        if current_gen != self.local_generation {
-            let reset_target = header.meta.reset_index.load(Ordering::Relaxed);
-            if let Ok(next_format) = read_header_format(header) {
-                self.local_format = next_format;
+        loop {
+            let meta = read_stable_meta(header).expect("ring metadata must remain valid");
+            let mut read_idx = header.consumer.read_index.load(Ordering::Relaxed);
+
+            if meta.generation != self.local_generation {
+                self.local_generation = meta.generation;
+                self.local_format = meta.format;
+                if read_idx < meta.reset_index {
+                    read_idx = meta.reset_index;
+                    header
+                        .consumer
+                        .read_index
+                        .store(read_idx, Ordering::Release);
+                }
+                generation_changed = true;
             }
-            self.local_generation = current_gen;
-            if read_idx < reset_target {
-                read_idx = reset_target;
+
+            let write_idx = header.producer.write_index.load(Ordering::Acquire);
+            let available = write_idx.saturating_sub(read_idx) as usize;
+            let to_read = available.min(output.len());
+            if to_read > 0 {
+                let slots = self.region.data_slots();
+                for (offset, dst) in output[..to_read].iter_mut().enumerate() {
+                    let slot_idx = ((read_idx as usize).wrapping_add(offset)) & self.region.mask;
+                    *dst = slots[slot_idx].load(Ordering::Relaxed);
+                }
+            }
+
+            fence(Ordering::Acquire);
+            if header.meta.meta_seq.load(Ordering::Relaxed) != meta.seq {
+                continue;
+            }
+
+            if to_read > 0 {
                 header
                     .consumer
                     .read_index
-                    .store(read_idx, Ordering::Release);
+                    .store(read_idx.wrapping_add(to_read as u64), Ordering::Release);
             }
-            generation_changed = true;
-        }
 
-        let write_idx = header.producer.write_index.load(Ordering::Acquire);
-        let available = write_idx.saturating_sub(read_idx) as usize;
-        let to_read = available.min(output.len());
-        if to_read > 0 {
-            let slots = data_slots(self.base_ptr, self.capacity_samples);
-            for (offset, dst) in output[..to_read].iter_mut().enumerate() {
-                let slot_idx = ((read_idx as usize).wrapping_add(offset)) & self.mask;
-                *dst = slots[slot_idx].load(Ordering::Relaxed);
-            }
-            header
-                .consumer
-                .read_index
-                .store(read_idx.wrapping_add(to_read as u64), Ordering::Release);
-        }
-
-        if generation_changed {
-            ReadOutcome::GenerationChanged {
-                generation: self.local_generation,
-                format: self.local_format,
-                read: to_read,
-            }
-        } else {
-            ReadOutcome::Samples {
+            return ReadOutcome {
                 read: to_read,
                 generation: self.local_generation,
                 format: self.local_format,
-            }
+                generation_changed,
+            };
         }
     }
 }
