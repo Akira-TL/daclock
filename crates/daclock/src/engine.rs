@@ -5,6 +5,7 @@ use crate::backend::{AudioBackend, BackendError};
 use crate::dsp::{LoopbackResampler, ResamplerError, SoftLimiterMixer};
 
 const DEFAULT_SCRATCH_SAMPLES: usize = 4096;
+const CONVERTED_INPUT_CHUNK_SAMPLES: usize = 512;
 const DEFAULT_CHANNELS: u16 = 2;
 const SYSTEM_LOOPBACK_RATE_HZ: u32 = 48_000;
 
@@ -55,6 +56,7 @@ enum ModeOverride {
 }
 
 struct ScratchBuffers {
+    primary_hw: Box<[i32]>,
     loopback: Box<[i32]>,
     resampled: Box<[i32]>,
     mixed: Box<[i32]>,
@@ -63,6 +65,7 @@ struct ScratchBuffers {
 impl ScratchBuffers {
     fn new(size: usize) -> Self {
         Self {
+            primary_hw: vec![0; size].into_boxed_slice(),
             loopback: vec![0; size].into_boxed_slice(),
             resampled: vec![0; size].into_boxed_slice(),
             mixed: vec![0; size].into_boxed_slice(),
@@ -88,6 +91,7 @@ pub struct DacLockEngine<B: AudioBackend> {
     generation: u64,
     consecutive_silent_blocks: u32,
     system_is_silent: bool,
+    primary_resampler: LoopbackResampler,
     resampler: LoopbackResampler,
     mixer: SoftLimiterMixer,
     scratch: ScratchBuffers,
@@ -109,6 +113,8 @@ impl<B: AudioBackend> DacLockEngine<B> {
         }
         backend.open_exclusive(initial_rate, DEFAULT_CHANNELS)?;
         let loopback_rate = backend.loopback_sample_rate_hz();
+        let primary_resampler =
+            LoopbackResampler::new(initial_rate, initial_rate, usize::from(DEFAULT_CHANNELS))?;
         let resampler =
             LoopbackResampler::new(loopback_rate, initial_rate, usize::from(DEFAULT_CHANNELS))?;
         Ok(Self {
@@ -125,6 +131,7 @@ impl<B: AudioBackend> DacLockEngine<B> {
             generation: 0,
             consecutive_silent_blocks: config.silence_hysteresis_blocks,
             system_is_silent: true,
+            primary_resampler,
             resampler,
             mixer: SoftLimiterMixer::default(),
             scratch: ScratchBuffers::new(DEFAULT_SCRATCH_SAMPLES),
@@ -151,23 +158,31 @@ impl<B: AudioBackend> DacLockEngine<B> {
         &mut self,
         rate_hz: u32,
     ) -> Result<SignalPathState, EngineError> {
-        let negotiated = self.negotiate_sample_rate(rate_hz)?;
-        self.config.default_hardware_rate_hz = negotiated.hardware_sample_rate_hz;
-        if !self.client_connected
-            && (self.hardware_sample_rate_hz != negotiated.hardware_sample_rate_hz
-                || self.resampler.source_rate_hz() != self.backend.loopback_sample_rate_hz())
+        let negotiated_default = self.negotiate_sample_rate(rate_hz)?;
+        self.config.default_hardware_rate_hz = negotiated_default.hardware_sample_rate_hz;
+        if let Some(active_format) = self.source_format
+            && self.client_connected
+        {
+            let was_paused = self.paused;
+            let generation = self.generation;
+            let state = self.configure_stream(active_format, generation)?;
+            self.paused = was_paused;
+            return Ok(state);
+        }
+        if self.hardware_sample_rate_hz != negotiated_default.hardware_sample_rate_hz
+            || self.resampler.source_rate_hz() != self.backend.loopback_sample_rate_hz()
         {
             let loopback_rate = self.backend.loopback_sample_rate_hz();
-            let next_resampler = LoopbackResampler::new(
-                loopback_rate,
-                negotiated.hardware_sample_rate_hz,
-                usize::from(self.hardware_channels),
-            )?;
+            let hw_rate = negotiated_default.hardware_sample_rate_hz;
+            let ch = usize::from(self.hardware_channels);
+            let next_primary = LoopbackResampler::new(hw_rate, hw_rate, ch)?;
+            let next_resampler = LoopbackResampler::new(loopback_rate, hw_rate, ch)?;
             if self.mode_override != ModeOverride::GamingBypass {
                 self.backend
-                    .open_exclusive(negotiated.hardware_sample_rate_hz, self.hardware_channels)?;
+                    .open_exclusive(hw_rate, self.hardware_channels)?;
             }
-            self.hardware_sample_rate_hz = negotiated.hardware_sample_rate_hz;
+            self.hardware_sample_rate_hz = hw_rate;
+            self.primary_resampler = next_primary;
             self.resampler = next_resampler;
         }
         Ok(self.signal_path())
@@ -194,20 +209,37 @@ impl<B: AudioBackend> DacLockEngine<B> {
                 integer_downsampled: false,
             });
         }
-        let best_divisor = supported
+        if let Some(divisor) = supported
             .iter()
             .copied()
             .filter(|&rate| {
                 rate > 0 && rate < source_rate_hz && source_rate_hz.is_multiple_of(rate)
             })
-            .max();
-        match best_divisor {
-            Some(rate) => Ok(NegotiatedRate {
-                hardware_sample_rate_hz: rate,
+            .max()
+        {
+            return Ok(NegotiatedRate {
+                hardware_sample_rate_hz: divisor,
                 integer_downsampled: true,
-            }),
-            None => Err(EngineError::IncompatibleSampleRate(source_rate_hz)),
+            });
         }
+        if let Some(lower_max) = supported
+            .iter()
+            .copied()
+            .filter(|&rate| rate > 0 && rate < source_rate_hz)
+            .max()
+        {
+            return Ok(NegotiatedRate {
+                hardware_sample_rate_hz: lower_max,
+                integer_downsampled: false,
+            });
+        }
+        if let Some(higher_min) = supported.iter().copied().filter(|&rate| rate > 0).min() {
+            return Ok(NegotiatedRate {
+                hardware_sample_rate_hz: higher_min,
+                integer_downsampled: false,
+            });
+        }
+        Err(EngineError::IncompatibleSampleRate(source_rate_hz))
     }
 
     pub fn configure_stream(
@@ -219,22 +251,33 @@ impl<B: AudioBackend> DacLockEngine<B> {
             .validate()
             .map_err(|_| EngineError::InvalidStreamFormat)?;
         let negotiated = self.negotiate_sample_rate(format.sample_rate_hz)?;
-        let need_reopen = self.hardware_sample_rate_hz != negotiated.hardware_sample_rate_hz
-            || self.hardware_channels != format.channels;
-        if need_reopen {
+        let hw_rate = negotiated.hardware_sample_rate_hz;
+        let ch = usize::from(format.channels);
+        let need_reopen =
+            self.hardware_sample_rate_hz != hw_rate || self.hardware_channels != format.channels;
+        let need_primary_rebuild = need_reopen
+            || self.primary_resampler.source_rate_hz() != format.sample_rate_hz
+            || self.primary_resampler.target_rate_hz() != hw_rate
+            || self.primary_resampler.channels() != ch
+            || !self.primary_resampler.is_passthrough();
+        let next_primary = if need_primary_rebuild {
+            Some(LoopbackResampler::new(format.sample_rate_hz, hw_rate, ch)?)
+        } else {
+            None
+        };
+        if need_reopen || self.resampler.source_rate_hz() != self.backend.loopback_sample_rate_hz()
+        {
             let loopback_rate = self.backend.loopback_sample_rate_hz();
-            let next_resampler = LoopbackResampler::new(
-                loopback_rate,
-                negotiated.hardware_sample_rate_hz,
-                usize::from(format.channels),
-            )?;
-            if self.mode_override != ModeOverride::GamingBypass {
-                self.backend
-                    .open_exclusive(negotiated.hardware_sample_rate_hz, format.channels)?;
+            let next_resampler = LoopbackResampler::new(loopback_rate, hw_rate, ch)?;
+            if need_reopen && self.mode_override != ModeOverride::GamingBypass {
+                self.backend.open_exclusive(hw_rate, format.channels)?;
             }
-            self.hardware_sample_rate_hz = negotiated.hardware_sample_rate_hz;
+            self.hardware_sample_rate_hz = hw_rate;
             self.hardware_channels = format.channels;
             self.resampler = next_resampler;
+        }
+        if let Some(primary) = next_primary {
+            self.primary_resampler = primary;
         }
         self.source_format = Some(format);
         self.integer_downsampled = negotiated.integer_downsampled;
@@ -301,11 +344,30 @@ impl<B: AudioBackend> DacLockEngine<B> {
         self.signal_path()
     }
 
+    pub fn flush(&mut self, generation: u64) -> Result<SignalPathState, EngineError> {
+        self.generation = generation;
+        if !self.primary_resampler.is_passthrough() {
+            self.primary_resampler = LoopbackResampler::new(
+                self.primary_resampler.source_rate_hz(),
+                self.primary_resampler.target_rate_hz(),
+                self.primary_resampler.channels(),
+            )?;
+        }
+        Ok(self.signal_path())
+    }
+
     pub fn on_client_disconnected(&mut self) -> SignalPathState {
         self.source_format = None;
         self.integer_downsampled = false;
         self.client_connected = false;
         self.paused = false;
+        if let Ok(passthrough) = LoopbackResampler::new(
+            self.hardware_sample_rate_hz,
+            self.hardware_sample_rate_hz,
+            usize::from(self.hardware_channels),
+        ) {
+            self.primary_resampler = passthrough;
+        }
         if self.mode_override == ModeOverride::FocusExclusive {
             self.mode_override = ModeOverride::Auto;
         }
@@ -385,43 +447,76 @@ impl<B: AudioBackend> DacLockEngine<B> {
     }
 
     fn process_chunk(&mut self, chunk: &[i32]) -> Result<(), EngineError> {
-        let chunk_len = chunk.len();
+        let active_primary = self.client_connected && !self.paused;
+        let uses_primary_conversion = active_primary && !self.primary_resampler.is_passthrough();
+        let hw_len = if uses_primary_conversion {
+            self.primary_resampler.push_input(chunk)?;
+            let produced = self
+                .primary_resampler
+                .drain_available_output(&mut self.scratch.primary_hw);
+            if produced == 0 {
+                return Ok(());
+            }
+            produced
+        } else {
+            chunk.len()
+        };
+
         if self.mode_override == ModeOverride::FocusExclusive {
             self.operating_mode = OperatingMode::FocusExclusive;
-            if self.client_connected && !self.paused {
-                self.backend.write_exclusive_samples(chunk)?;
+            if active_primary {
+                if uses_primary_conversion {
+                    self.backend
+                        .write_exclusive_samples(&self.scratch.primary_hw[..hw_len])?;
+                } else {
+                    self.backend.write_exclusive_samples(chunk)?;
+                }
             } else {
-                self.scratch.mixed[..chunk_len].fill(0);
+                self.scratch.mixed[..hw_len].fill(0);
                 self.backend
-                    .write_exclusive_samples(&self.scratch.mixed[..chunk_len])?;
+                    .write_exclusive_samples(&self.scratch.mixed[..hw_len])?;
             }
             return Ok(());
         }
 
-        self.pull_resampled_loopback(chunk_len)?;
+        self.pull_resampled_loopback(hw_len)?;
 
-        if !self.client_connected || self.paused {
+        if !active_primary {
             self.operating_mode = OperatingMode::SoftLimitedMixing;
             self.backend
-                .write_exclusive_samples(&self.scratch.resampled[..chunk_len])?;
+                .write_exclusive_samples(&self.scratch.resampled[..hw_len])?;
             return Ok(());
         }
 
         if self.system_is_silent && self.mixer.is_ducking_recovered() {
             self.operating_mode = OperatingMode::SilentBypassBitPerfect;
-            self.backend.write_exclusive_samples(chunk)?;
+            if uses_primary_conversion {
+                self.backend
+                    .write_exclusive_samples(&self.scratch.primary_hw[..hw_len])?;
+            } else {
+                self.backend.write_exclusive_samples(chunk)?;
+            }
             return Ok(());
         }
 
         self.operating_mode = OperatingMode::SoftLimitedMixing;
-        self.mixer.mix_block(
-            chunk,
-            &self.scratch.resampled[..chunk_len],
-            !self.system_is_silent,
-            &mut self.scratch.mixed[..chunk_len],
-        );
+        if uses_primary_conversion {
+            self.mixer.mix_block(
+                &self.scratch.primary_hw[..hw_len],
+                &self.scratch.resampled[..hw_len],
+                !self.system_is_silent,
+                &mut self.scratch.mixed[..hw_len],
+            );
+        } else {
+            self.mixer.mix_block(
+                chunk,
+                &self.scratch.resampled[..hw_len],
+                !self.system_is_silent,
+                &mut self.scratch.mixed[..hw_len],
+            );
+        }
         self.backend
-            .write_exclusive_samples(&self.scratch.mixed[..chunk_len])?;
+            .write_exclusive_samples(&self.scratch.mixed[..hw_len])?;
         Ok(())
     }
 
@@ -433,8 +528,13 @@ impl<B: AudioBackend> DacLockEngine<B> {
             self.operating_mode = OperatingMode::GamingBypass;
             return Ok(self.signal_path());
         }
-        let scratch_cap = self.scratch.capacity();
-        for chunk in primary_samples.chunks(scratch_cap) {
+        let step =
+            if self.client_connected && !self.paused && !self.primary_resampler.is_passthrough() {
+                CONVERTED_INPUT_CHUNK_SAMPLES
+            } else {
+                self.scratch.capacity()
+            };
+        for chunk in primary_samples.chunks(step) {
             self.process_chunk(chunk)?;
         }
         Ok(self.signal_path())

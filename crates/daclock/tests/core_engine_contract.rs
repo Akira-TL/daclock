@@ -59,6 +59,67 @@ fn downsamples_by_integer_divisor_when_source_exceeds_hardware_limit() {
         .expect("352.8 kHz should fall back to 176.4 kHz integer divisor");
     assert_eq!(state_352.hardware_sample_rate_hz, 176_400);
     assert!(state_352.integer_downsampled);
+
+    engine
+        .configure_stream(stereo(384_000, BitDepth::Pcm32), 3)
+        .expect("384 kHz stream should configure");
+    let input_384: Vec<i32> = (0..4096)
+        .flat_map(|idx| {
+            let phase = 2.0 * std::f64::consts::PI * 1000.0 * (idx as f64) / 384_000.0;
+            let val = (phase.sin() * 0.5 * 2_147_483_647.0) as i32;
+            [val, val]
+        })
+        .collect();
+    engine.backend_mut().clear_rendered_samples();
+    engine
+        .process_block(&input_384)
+        .expect("host should actively downsample 384 kHz primary stream to 192 kHz");
+    let rendered_len = engine.backend().rendered_samples().len();
+    assert!(
+        (3800..=4300).contains(&rendered_len),
+        "expected ~2:1 downsampled output (~4096 stereo samples from 8192 input), got {rendered_len}"
+    );
+    let peak = engine
+        .backend()
+        .rendered_samples()
+        .iter()
+        .map(|s| s.unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        peak > 500_000_000,
+        "downsampled signal lost amplitude: {peak}"
+    );
+}
+
+#[test]
+fn converts_non_divisor_rate_on_fixed_rate_hardware_without_burdening_client() {
+    let backend = MemoryAudioBackend::new(vec![48_000]);
+    let mut engine =
+        DacLockEngine::new(backend, EngineConfig::default()).expect("48k-only hardware init");
+
+    let state = engine
+        .configure_stream(stereo(44_100, BitDepth::Pcm16), 1)
+        .expect("44.1 kHz stream must be accepted and converted by host on 48 kHz-only DAC");
+    assert_eq!(state.hardware_sample_rate_hz, 48_000);
+    assert!(!state.integer_downsampled);
+
+    let input_44k: Vec<i32> = (0..4410)
+        .flat_map(|idx| {
+            let phase = 2.0 * std::f64::consts::PI * 440.0 * (idx as f64) / 44_100.0;
+            let val = (phase.sin() * 0.5 * 2_147_483_647.0) as i32;
+            [val, val]
+        })
+        .collect();
+    engine.backend_mut().clear_rendered_samples();
+    engine
+        .process_block(&input_44k)
+        .expect("host should convert 44.1 kHz to 48 kHz internally");
+    let rendered_len = engine.backend().rendered_samples().len();
+    assert!(
+        rendered_len >= 8500,
+        "expected ~48k output samples from 0.1s 44.1k input, got {rendered_len}"
+    );
 }
 
 #[test]

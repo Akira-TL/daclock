@@ -228,6 +228,15 @@ impl LoopbackResampler {
         interleaved_out[taken..].fill(0);
     }
 
+    pub fn drain_available_output(&mut self, dst: &mut [i32]) -> usize {
+        let avail = self.pending_out.len().min(dst.len());
+        let aligned = avail - (avail % self.channels);
+        if aligned == 0 {
+            return 0;
+        }
+        self.pending_out.pop_into(&mut dst[..aligned])
+    }
+
     pub fn required_input_samples(&self, output_samples: usize) -> usize {
         let out_frames = output_samples / self.channels;
         if out_frames == 0 {

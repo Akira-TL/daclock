@@ -37,11 +37,18 @@ pub fn handle_control_request<B: AudioBackend>(
         ControlRequest::Pause => ControlResponse::SignalPath {
             state: engine.pause(),
         },
-        ControlRequest::Flush { .. } | ControlRequest::GetSignalPath => {
-            ControlResponse::SignalPath {
-                state: engine.signal_path(),
-            }
-        }
+        ControlRequest::Flush { generation } => match engine.flush(generation) {
+            Ok(state) => ControlResponse::SignalPath { state },
+            Err(err) => ControlResponse::Error {
+                error: ControlError {
+                    code: "flush_failed".to_string(),
+                    message: err.to_string(),
+                },
+            },
+        },
+        ControlRequest::GetSignalPath => ControlResponse::SignalPath {
+            state: engine.signal_path(),
+        },
         ControlRequest::SetMode { mode } => match engine.set_mode(mode) {
             Ok(state) => ControlResponse::SignalPath { state },
             Err(err) => ControlResponse::Error {
