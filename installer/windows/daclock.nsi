@@ -50,10 +50,7 @@ Section "DacLock 音频宿主主程序 / Core Host (Required)" SecCore
     DetailPrint "检测到已安装版本 DacLock $0，正在升级至 ${APP_VERSION}..."
   ${EndIf}
 
-  IfFileExists "$INSTDIR\daclock.exe" 0 +3
-    nsExec::Exec '"$INSTDIR\daclock.exe" --quit'
-    Sleep 400
-  nsExec::Exec 'cmd /C taskkill /F /IM daclock.exe >nul 2>&1'
+  nsExec::Exec /TIMEOUT=2500 'cmd /C taskkill /F /IM daclock.exe >nul 2>&1'
   Sleep 200
 
   SetOutPath "$INSTDIR"
@@ -76,7 +73,7 @@ Section "DacLock 音频宿主主程序 / Core Host (Required)" SecCore
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   IfSilent 0 +2
-    Exec '"$INSTDIR\daclock.exe" --background'
+    ExecShell "" "$INSTDIR\daclock.exe" "--background"
 SectionEnd
 
 Section "开机自启（静默后台常驻）/ Start with Windows (Background)" SecAutoStart
@@ -105,9 +102,9 @@ SectionEnd
 
 Section "Uninstall"
   IfFileExists "$INSTDIR\daclock.exe" 0 +3
-    nsExec::Exec '"$INSTDIR\daclock.exe" --quit'
-    Sleep 400
-  nsExec::Exec 'cmd /C taskkill /F /IM daclock.exe >nul 2>&1'
+    nsExec::Exec /TIMEOUT=1500 '"$INSTDIR\daclock.exe" --quit'
+    Sleep 300
+  nsExec::Exec /TIMEOUT=2500 'cmd /C taskkill /F /IM daclock.exe >nul 2>&1'
   Sleep 200
 
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DacLock"
