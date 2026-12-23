@@ -5,12 +5,38 @@ fn main() {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
-    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use daclock::i18n::strings;
+    use daclock::platform_win::tray::{PANEL_CLASS_NAME, WM_SHOW_PANEL};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, MB_ICONERROR, MB_OK, MessageBoxW, PostMessageW,
+    };
     use windows::core::PCWSTR;
 
-    let config = daclock::HostConfig::load_or_default();
+    let background_flag = std::env::args().any(|arg| arg == "--background" || arg == "--silent");
+    let wide_class: Vec<u16> = OsStr::new(PANEL_CLASS_NAME)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    if let Ok(existing) = unsafe { FindWindowW(PCWSTR(wide_class.as_ptr()), PCWSTR::null()) }
+        && !existing.0.is_null()
+    {
+        if !background_flag {
+            unsafe {
+                let _ = PostMessageW(Some(existing), WM_SHOW_PANEL, WPARAM(0), LPARAM(0));
+            }
+        }
+        return;
+    }
+
+    let mut config = daclock::HostConfig::load_or_default();
+    if background_flag {
+        config.start_minimized = true;
+    }
+    let lang = config.language.resolve();
     if let Err(err) = daclock::platform_win::runtime::run_host(config) {
-        let title: Vec<u16> = OsStr::new("DacLock 启动失败")
+        let s = strings(lang);
+        let title: Vec<u16> = OsStr::new(s.err_startup_failed)
             .encode_wide()
             .chain(Some(0))
             .collect();

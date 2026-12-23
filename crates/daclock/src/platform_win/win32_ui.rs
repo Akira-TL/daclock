@@ -1,19 +1,24 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, BM_GETCHECK, CreatePopupMenu, CreateWindowExW, DestroyMenu, GetCursorPos, HMENU,
-    MB_ICONINFORMATION, MB_OK, MF_STRING, MessageBoxW, SW_SHOW, SendMessageW, SetForegroundWindow,
-    SetWindowTextW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_SETFONT, WS_CHILD, WS_VISIBLE,
+    AppendMenuW, BM_GETCHECK, CreatePopupMenu, CreateWindowExW, DestroyMenu, GetCursorPos, HICON,
+    HMENU, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW,
+    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MessageBoxW, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowTextW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
+use crate::i18n::{ResolvedLang, strings};
+
 const BST_CHECKED_VAL: usize = 1;
 const VBCABLE_URL: &str = "https://vb-audio.com/Cable/";
+const APP_ICON_RESOURCE_ID: usize = 1;
 
 pub(crate) struct Rect(
     pub(crate) i32,
@@ -21,6 +26,16 @@ pub(crate) struct Rect(
     pub(crate) i32,
     pub(crate) i32,
 );
+
+pub(crate) enum TrayMenuItem {
+    Header(String),
+    Action {
+        id: usize,
+        label: String,
+        checked: bool,
+    },
+    Separator,
+}
 
 pub(crate) fn to_wide_null(text: &str) -> Vec<u16> {
     OsStr::new(text).encode_wide().chain(Some(0)).collect()
@@ -48,6 +63,30 @@ pub(crate) fn apply_font(hwnd: HWND, font: HFONT) {
             Some(WPARAM(font.0 as usize)),
             Some(LPARAM(1)),
         );
+    }
+}
+
+pub(crate) fn load_app_icon(size_px: i32) -> HICON {
+    unsafe {
+        let module = GetModuleHandleW(PCWSTR::null()).ok();
+        let hinst = module.map(|m| HINSTANCE(m.0));
+        let flags = if size_px == 0 {
+            LR_DEFAULTSIZE | LR_SHARED
+        } else {
+            LR_SHARED
+        };
+        if let Ok(handle) = LoadImageW(
+            hinst,
+            PCWSTR(APP_ICON_RESOURCE_ID as *const u16),
+            IMAGE_ICON,
+            size_px,
+            size_px,
+            flags,
+        ) && !handle.0.is_null()
+        {
+            return HICON(handle.0);
+        }
+        LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
     }
 }
 
@@ -87,7 +126,21 @@ pub(crate) fn is_checked(hwnd: HWND) -> bool {
     unsafe { SendMessageW(hwnd, BM_GETCHECK, None, None).0 as usize == BST_CHECKED_VAL }
 }
 
-pub(crate) fn open_vbcable_download(hwnd: HWND) {
+pub(crate) fn show_info_dialog(hwnd: HWND, title: &str, body: &str) {
+    let wide_title = to_wide_null(title);
+    let wide_body = to_wide_null(body);
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(wide_body.as_ptr()),
+            PCWSTR(wide_title.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
+pub(crate) fn open_vbcable_download(hwnd: HWND, lang: ResolvedLang) {
+    let s = strings(lang);
     let verb = to_wide_null("open");
     let url = to_wide_null(VBCABLE_URL);
     unsafe {
@@ -100,33 +153,40 @@ pub(crate) fn open_vbcable_download(hwnd: HWND) {
             SW_SHOW,
         );
     }
-    let title = to_wide_null("安装固定采样率虚拟声卡（VB-CABLE）");
-    let msg = to_wide_null(
-        "已在浏览器打开 VB-Audio 官方下载页（https://vb-audio.com/Cable/）。\n\n\
-         安装步骤：\n\
-         1. 下载并解压 VBCABLE_Driver_Pack 压缩包；\n\
-         2. 右键以管理员身份运行 VBCABLE_Setup_x64.exe 完成安装；\n\
-         3. 返回本窗口点击【刷新设备】，在虚拟声卡下拉框选中 CABLE Input；\n\
-         4. 点击【应用并接管】即可享受音乐动态原码切频与系统声音共存。",
-    );
-    unsafe {
-        MessageBoxW(
-            Some(hwnd),
-            PCWSTR(msg.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_OK | MB_ICONINFORMATION,
-        );
-    }
+    show_info_dialog(hwnd, s.vbcable_dialog_title, s.vbcable_dialog_body);
 }
 
-pub(crate) unsafe fn show_tray_menu(hwnd: HWND, items: &[(usize, &str)]) {
+pub(crate) unsafe fn show_tray_menu(hwnd: HWND, items: &[TrayMenuItem]) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
-    for &(id, label) in items {
-        let wide = to_wide_null(label);
-        unsafe {
-            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(wide.as_ptr()));
+    for item in items {
+        match item {
+            TrayMenuItem::Separator => unsafe {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            },
+            TrayMenuItem::Header(label) => {
+                let wide = to_wide_null(label);
+                unsafe {
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING | MF_GRAYED | MF_DISABLED,
+                        0,
+                        PCWSTR(wide.as_ptr()),
+                    );
+                }
+            }
+            TrayMenuItem::Action { id, label, checked } => {
+                let wide = to_wide_null(label);
+                let flags = if *checked {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                unsafe {
+                    let _ = AppendMenuW(menu, flags, *id, PCWSTR(wide.as_ptr()));
+                }
+            }
         }
     }
     let mut pt = POINT::default();

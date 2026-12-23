@@ -5,6 +5,7 @@ use daclock_ipc::GainConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::EngineConfig;
+use crate::i18n::UiLanguage;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,6 +24,9 @@ pub struct HostConfig {
     pub system_gain_db: f32,
     pub ducking_enabled: bool,
     pub ducking_attenuation_db: f32,
+    pub hide_tray_icon: bool,
+    pub start_minimized: bool,
+    pub language: UiLanguage,
 }
 
 impl Default for HostConfig {
@@ -42,6 +46,9 @@ impl Default for HostConfig {
             system_gain_db: 0.0,
             ducking_enabled: false,
             ducking_attenuation_db: -12.0,
+            hide_tray_icon: false,
+            start_minimized: false,
+            language: UiLanguage::Auto,
         }
     }
 }

@@ -5,71 +5,61 @@ use std::sync::{Arc, Mutex, mpsc};
 use daclock_ipc::{GainConfig, OperatingMode, SignalPathState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, CreateFontW, DeleteObject, FONT_CHARSET, FONT_CLIP_PRECISION,
+    COLOR_WINDOW, CreateFontW, DeleteObject, FONT_CHARSET, FONT_CLIP_PRECISION,
     FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, HBRUSH, HFONT, HGDIOBJ,
 };
 use windows::Win32::UI::Controls::{
     ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TBM_SETPOS, TBM_SETRANGE,
-    TBS_AUTOTICKS, TRACKBAR_CLASSW,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING,
-    CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW,
-    DispatchMessageW, GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HMENU,
-    IDI_APPLICATION, KillTimer, LoadIconW, MSG, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_HIDE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_HSCROLL, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_CAPTION, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CreateWindowExW,
+    DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, HICON, HMENU, ICON_BIG, ICON_SMALL, KillTimer, MSG, PostQuitMessage,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HSCROLL, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::PCWSTR;
 
 use crate::host_config::HostConfig;
+use crate::i18n::{ResolvedLang, UiLanguage, mode_label, strings};
+use crate::platform_win::panel_layout::{
+    ID_BTN_APPLY, ID_BTN_DOWNLOAD_VBCABLE, ID_BTN_HIDE_TO_BG, ID_BTN_REFRESH, ID_CHECK_DUCKING,
+    ID_CHECK_HIDE_TRAY, ID_CHECK_START_MINIMIZED, ID_COMBO_LANGUAGE, ID_COMBO_PHYSICAL,
+    ID_RADIO_AUTO, ID_RADIO_FOCUS, ID_RADIO_GAMING, PanelControls, create_panel_controls,
+};
 use crate::platform_win::wasapi::{
     EndpointInfo, ExclusiveFormatOption, enumerate_render_endpoints, probe_device_exclusive_formats,
 };
 use crate::platform_win::win32_ui::{
-    Rect, create_control, fill_tip, is_checked, open_vbcable_download, set_window_text,
-    show_tray_menu, to_wide_null,
+    TrayMenuItem, fill_tip, is_checked, load_app_icon, open_vbcable_download, set_window_text,
+    show_info_dialog, show_tray_menu, to_wide_null,
 };
+
+pub const PANEL_CLASS_NAME: &str = "DacLockControlPanelClass";
+pub const WM_SHOW_PANEL: u32 = WM_APP + 2;
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const TIMER_REFRESH_ID: usize = 1;
 const TIMER_REFRESH_MS: u32 = 300;
 const TRAY_UID: u32 = 1;
 
-const ID_STATUS_MODE: usize = 2001;
-const ID_STATUS_HW: usize = 2031;
-const ID_STATUS_SRC: usize = 2032;
-const ID_STATUS_NOTE: usize = 2033;
-const ID_COMBO_PHYSICAL: usize = 2002;
-const ID_COMBO_VIRTUAL: usize = 2003;
-const ID_COMBO_FORMAT: usize = 2008;
-const ID_CHECK_AUTO_ROUTE: usize = 2004;
-const ID_BTN_REFRESH: usize = 2005;
-const ID_BTN_APPLY: usize = 2006;
-const ID_BTN_DOWNLOAD_VBCABLE: usize = 2007;
-const ID_RADIO_AUTO: usize = 2010;
-const ID_RADIO_FOCUS: usize = 2011;
-const ID_RADIO_GAMING: usize = 2012;
-const ID_SLIDER_PRIMARY: usize = 2020;
-const ID_LABEL_PRIMARY: usize = 2021;
-const ID_SLIDER_SYSTEM: usize = 2022;
-const ID_LABEL_SYSTEM: usize = 2023;
-const ID_CHECK_DUCKING: usize = 2024;
-
 const CMD_TRAY_SHOW: usize = 1000;
 const CMD_MODE_AUTO: usize = 1001;
 const CMD_MODE_FOCUS: usize = 1002;
 const CMD_MODE_GAMING: usize = 1003;
+const CMD_TRAY_HIDE_ICON: usize = 1010;
+const CMD_TRAY_SWITCH_LANG: usize = 1011;
 const CMD_EXIT: usize = 1099;
 
-const WINDOW_W: i32 = 620;
-const WINDOW_H: i32 = 576;
+const WINDOW_W: i32 = 640;
+const WINDOW_H: i32 = 684;
 const BST_CHECKED_VAL: usize = 1;
 const CBN_SELCHANGE_CODE: usize = 1;
 const TBM_GETPOS: u32 = 0x0400;
@@ -84,6 +74,7 @@ pub enum UiCommand {
     },
     SetMode(OperatingMode),
     SetGain(GainConfig),
+    SetLanguage(ResolvedLang),
 }
 
 pub struct UiSnapshot {
@@ -98,89 +89,161 @@ struct PanelState {
     snapshot: Arc<Mutex<UiSnapshot>>,
     shutdown_requested: Arc<AtomicBool>,
     config: HostConfig,
+    lang: ResolvedLang,
+    tray_icon_visible: bool,
+    tray_icon: HICON,
     endpoints: Vec<EndpointInfo>,
     supported_formats: Vec<ExclusiveFormatOption>,
     font: HFONT,
-    status_mode_hwnd: HWND,
-    status_hw_hwnd: HWND,
-    status_src_hwnd: HWND,
-    status_note_hwnd: HWND,
-    physical_combo: HWND,
-    virtual_combo: HWND,
-    format_combo: HWND,
-    auto_route_check: HWND,
-    radio_auto: HWND,
-    radio_focus: HWND,
-    radio_gaming: HWND,
-    primary_slider: HWND,
-    primary_label: HWND,
-    system_slider: HWND,
-    system_label: HWND,
-    ducking_check: HWND,
+    ui: PanelControls,
 }
 
-fn mode_label(mode: OperatingMode, virtual_connected: bool) -> &'static str {
-    match mode {
-        OperatingMode::SilentBypassBitPerfect => "静音旁路直通（原码无损）",
-        OperatingMode::SoftLimitedMixing => "防削波软限幅混音",
-        OperatingMode::FocusExclusive => "专注免打扰模式（屏蔽系统声）",
-        OperatingMode::GamingBypass => {
-            if virtual_connected {
-                "游戏直通模式（已释放独占）"
-            } else {
-                "安全待机（未接管独占，系统正常出声）"
-            }
+fn build_notify_icon_data(hwnd: HWND, icon: HICON, lang: ResolvedLang) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY_CALLBACK,
+        hIcon: icon,
+        ..Default::default()
+    };
+    fill_tip(&mut nid.szTip, strings(lang).tray_tooltip);
+    nid
+}
+
+fn sync_tray_icon(hwnd: HWND, state: &mut PanelState, show_icon: bool) {
+    let nid = build_notify_icon_data(hwnd, state.tray_icon, state.lang);
+    unsafe {
+        if show_icon && !state.tray_icon_visible {
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            state.tray_icon_visible = true;
+        } else if !show_icon && state.tray_icon_visible {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            state.tray_icon_visible = false;
+        } else if show_icon && state.tray_icon_visible {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
 }
 
 fn render_status_fields(state: &PanelState, snap: &UiSnapshot) {
+    let s = strings(state.lang);
     let sp = &snap.signal_path;
     let downsample = if sp.integer_downsampled {
-        "（整数分频降级）"
+        s.status_integer_downsample
     } else {
         ""
     };
     let source_desc = match sp.source_format {
         Some(fmt) => format!(
-            "{} Hz / {:?} / {} 声道",
-            fmt.sample_rate_hz, fmt.bit_depth, fmt.channels
+            "{} Hz / {:?} / {} {}",
+            fmt.sample_rate_hz, fmt.bit_depth, fmt.channels, s.status_channels_unit
         ),
-        None => "待机（当前仅转发系统回环音频）".to_string(),
+        None => s.status_standby_src.to_string(),
     };
     let virtual_tag = if snap.virtual_connected {
-        "虚拟声卡已就绪"
+        s.status_virtual_ready
     } else {
-        "未检测到虚拟声卡"
+        s.status_virtual_missing
     };
     set_window_text(
-        state.status_mode_hwnd,
+        state.ui.status_mode_hwnd,
         &format!(
-            "运行模式：{}  |  {}",
-            mode_label(sp.operating_mode, snap.virtual_connected),
+            "{}{}  |  {}",
+            s.status_mode_prefix,
+            mode_label(state.lang, sp.operating_mode, snap.virtual_connected),
             virtual_tag
         ),
     );
     set_window_text(
-        state.status_hw_hwnd,
+        state.ui.status_hw_hwnd,
         &format!(
-            "硬件独占：{} Hz / {}-bit{}",
-            sp.hardware_sample_rate_hz, snap.hardware_bit_depth, downsample
+            "{}{} Hz / {}-bit{}",
+            s.status_hw_prefix, sp.hardware_sample_rate_hz, snap.hardware_bit_depth, downsample
         ),
     );
-    set_window_text(state.status_src_hwnd, &format!("当前音源：{source_desc}"));
     set_window_text(
-        state.status_note_hwnd,
-        &format!("状态提示：{}", snap.status_note),
+        state.ui.status_src_hwnd,
+        &format!("{}{source_desc}", s.status_src_prefix),
     );
+    set_window_text(
+        state.ui.status_note_hwnd,
+        &format!("{}{}", s.status_note_prefix, snap.status_note),
+    );
+}
+
+fn populate_language_combo(state: &PanelState) {
+    let s = strings(state.lang);
+    unsafe {
+        SendMessageW(state.ui.language_combo, CB_RESETCONTENT, None, None);
+    }
+    for label in [s.lang_auto, s.lang_zh, s.lang_en] {
+        let wide = to_wide_null(label);
+        unsafe {
+            SendMessageW(
+                state.ui.language_combo,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(wide.as_ptr() as isize)),
+            );
+        }
+    }
+    let idx = match state.config.language {
+        UiLanguage::Auto => 0usize,
+        UiLanguage::ZhCn => 1usize,
+        UiLanguage::EnUs => 2usize,
+    };
+    unsafe {
+        SendMessageW(
+            state.ui.language_combo,
+            CB_SETCURSEL,
+            Some(WPARAM(idx)),
+            None,
+        );
+    }
+}
+
+fn apply_language_texts(hwnd: HWND, state: &mut PanelState) {
+    let s = strings(state.lang);
+    let ui = &state.ui;
+    set_window_text(hwnd, s.window_title);
+    set_window_text(ui.group_status, s.group_status);
+    set_window_text(ui.group_devices, s.group_devices);
+    set_window_text(ui.lbl_physical, s.label_physical_dac);
+    set_window_text(ui.lbl_virtual, s.label_virtual_cable);
+    set_window_text(ui.lbl_format, s.label_default_format);
+    set_window_text(ui.auto_route_check, s.check_auto_route);
+    set_window_text(ui.btn_refresh, s.btn_refresh);
+    set_window_text(ui.btn_apply, s.btn_apply);
+    set_window_text(ui.btn_vbcable, s.btn_download_vbcable);
+    set_window_text(ui.group_mode, s.group_mode);
+    set_window_text(ui.radio_auto, s.radio_auto);
+    set_window_text(ui.radio_focus, s.radio_focus);
+    set_window_text(ui.radio_gaming, s.radio_gaming);
+    set_window_text(ui.group_mixer, s.group_mixer);
+    set_window_text(ui.lbl_primary_gain, s.label_primary_gain);
+    set_window_text(ui.lbl_system_gain, s.label_system_gain);
+    set_window_text(ui.ducking_check, s.check_ducking);
+    set_window_text(ui.group_bg, s.group_background);
+    set_window_text(ui.hide_tray_check, s.check_hide_tray);
+    set_window_text(ui.start_min_check, s.check_start_minimized);
+    set_window_text(ui.lbl_language, s.label_language);
+    set_window_text(ui.btn_hide_to_bg, s.btn_hide_to_bg);
+    populate_language_combo(state);
+    populate_device_combos(state);
+    sync_tray_icon(hwnd, state, !state.config.hide_tray_icon);
+    if let Ok(snap) = state.snapshot.try_lock() {
+        render_status_fields(state, &snap);
+    }
 }
 
 fn populate_format_combo(state: &mut PanelState) {
     unsafe {
-        SendMessageW(state.format_combo, CB_RESETCONTENT, None, None);
+        SendMessageW(state.ui.format_combo, CB_RESETCONTENT, None, None);
     }
     state.supported_formats.clear();
-    let p_sel = unsafe { SendMessageW(state.physical_combo, CB_GETCURSEL, None, None).0 };
+    let p_sel = unsafe { SendMessageW(state.ui.physical_combo, CB_GETCURSEL, None, None).0 };
     if p_sel < 0 || (p_sel as usize) >= state.endpoints.len() {
         return;
     }
@@ -202,7 +265,7 @@ fn populate_format_combo(state: &mut PanelState) {
         ));
         unsafe {
             SendMessageW(
-                state.format_combo,
+                state.ui.format_combo,
                 CB_ADDSTRING,
                 None,
                 Some(LPARAM(label.as_ptr() as isize)),
@@ -219,7 +282,7 @@ fn populate_format_combo(state: &mut PanelState) {
     let selected_idx = exact_idx.or(rate_idx).unwrap_or(0);
     unsafe {
         SendMessageW(
-            state.format_combo,
+            state.ui.format_combo,
             CB_SETCURSEL,
             Some(WPARAM(selected_idx)),
             None,
@@ -230,14 +293,14 @@ fn populate_format_combo(state: &mut PanelState) {
 fn populate_device_combos(state: &mut PanelState) {
     state.endpoints = enumerate_render_endpoints().unwrap_or_default();
     unsafe {
-        SendMessageW(state.physical_combo, CB_RESETCONTENT, None, None);
-        SendMessageW(state.virtual_combo, CB_RESETCONTENT, None, None);
+        SendMessageW(state.ui.physical_combo, CB_RESETCONTENT, None, None);
+        SendMessageW(state.ui.virtual_combo, CB_RESETCONTENT, None, None);
     }
 
-    let none_label = to_wide_null("（未选择 / 安全待机，不拦截系统声音）");
+    let none_label = to_wide_null(strings(state.lang).virtual_none_option);
     unsafe {
         SendMessageW(
-            state.virtual_combo,
+            state.ui.virtual_combo,
             CB_ADDSTRING,
             None,
             Some(LPARAM(none_label.as_ptr() as isize)),
@@ -252,13 +315,13 @@ fn populate_device_combos(state: &mut PanelState) {
         let wide_name = to_wide_null(&ep.friendly_name);
         unsafe {
             SendMessageW(
-                state.physical_combo,
+                state.ui.physical_combo,
                 CB_ADDSTRING,
                 None,
                 Some(LPARAM(wide_name.as_ptr() as isize)),
             );
             SendMessageW(
-                state.virtual_combo,
+                state.ui.virtual_combo,
                 CB_ADDSTRING,
                 None,
                 Some(LPARAM(wide_name.as_ptr() as isize)),
@@ -277,14 +340,14 @@ fn populate_device_combos(state: &mut PanelState) {
     unsafe {
         if !state.endpoints.is_empty() {
             SendMessageW(
-                state.physical_combo,
+                state.ui.physical_combo,
                 CB_SETCURSEL,
                 Some(WPARAM(physical_idx)),
                 None,
             );
         }
         SendMessageW(
-            state.virtual_combo,
+            state.ui.virtual_combo,
             CB_SETCURSEL,
             Some(WPARAM(virtual_idx)),
             None,
@@ -302,35 +365,36 @@ fn sync_mode_radios(state: &PanelState, mode: OperatingMode) {
         }
     };
     unsafe {
-        SendMessageW(state.radio_auto, BM_SETCHECK, Some(WPARAM(a)), None);
-        SendMessageW(state.radio_focus, BM_SETCHECK, Some(WPARAM(f)), None);
-        SendMessageW(state.radio_gaming, BM_SETCHECK, Some(WPARAM(g)), None);
+        SendMessageW(state.ui.radio_auto, BM_SETCHECK, Some(WPARAM(a)), None);
+        SendMessageW(state.ui.radio_focus, BM_SETCHECK, Some(WPARAM(f)), None);
+        SendMessageW(state.ui.radio_gaming, BM_SETCHECK, Some(WPARAM(g)), None);
     }
 }
 
 fn send_gain_update(state: &mut PanelState) {
     let primary_pos =
-        unsafe { SendMessageW(state.primary_slider, TBM_GETPOS, None, None).0 as i32 };
-    let system_pos = unsafe { SendMessageW(state.system_slider, TBM_GETPOS, None, None).0 as i32 };
+        unsafe { SendMessageW(state.ui.primary_slider, TBM_GETPOS, None, None).0 as i32 };
+    let system_pos =
+        unsafe { SendMessageW(state.ui.system_slider, TBM_GETPOS, None, None).0 as i32 };
     let primary_db = (primary_pos - 24) as f32;
     let system_db = (system_pos - 36) as f32;
-    let ducking = is_checked(state.ducking_check);
+    let ducking = is_checked(state.ui.ducking_check);
 
     state.config.primary_gain_db = primary_db;
     state.config.system_gain_db = system_db;
     state.config.ducking_enabled = ducking;
     let _ = state.config.save_default();
 
-    set_window_text(state.primary_label, &format!("{primary_db:>3.0} dB"));
-    set_window_text(state.system_label, &format!("{system_db:>3.0} dB"));
+    set_window_text(state.ui.primary_label, &format!("{primary_db:>3.0} dB"));
+    set_window_text(state.ui.system_label, &format!("{system_db:>3.0} dB"));
     let _ = state
         .cmd_tx
         .send(UiCommand::SetGain(state.config.to_gain_config()));
 }
 
 fn apply_selected_devices(state: &mut PanelState) {
-    let p_sel = unsafe { SendMessageW(state.physical_combo, CB_GETCURSEL, None, None).0 };
-    let v_sel = unsafe { SendMessageW(state.virtual_combo, CB_GETCURSEL, None, None).0 };
+    let p_sel = unsafe { SendMessageW(state.ui.physical_combo, CB_GETCURSEL, None, None).0 };
+    let v_sel = unsafe { SendMessageW(state.ui.virtual_combo, CB_GETCURSEL, None, None).0 };
     if p_sel < 0 || (p_sel as usize) >= state.endpoints.len() {
         return;
     }
@@ -340,7 +404,7 @@ fn apply_selected_devices(state: &mut PanelState) {
     } else {
         None
     };
-    let f_sel = unsafe { SendMessageW(state.format_combo, CB_GETCURSEL, None, None).0 };
+    let f_sel = unsafe { SendMessageW(state.ui.format_combo, CB_GETCURSEL, None, None).0 };
     let (default_rate_hz, default_bit_depth) =
         if f_sel >= 0 && (f_sel as usize) < state.supported_formats.len() {
             let fmt = state.supported_formats[f_sel as usize];
@@ -351,7 +415,7 @@ fn apply_selected_devices(state: &mut PanelState) {
                 state.config.default_hardware_bit_depth,
             )
         };
-    let auto_route = is_checked(state.auto_route_check);
+    let auto_route = is_checked(state.ui.auto_route_check);
 
     state.config.physical_device_id = Some(physical_id.clone());
     state.config.virtual_device_id = virtual_id.clone();
@@ -369,13 +433,111 @@ fn apply_selected_devices(state: &mut PanelState) {
     });
 }
 
-unsafe fn open_tray_context_menu(hwnd: HWND) {
+fn set_hide_tray_icon(hwnd: HWND, state: &mut PanelState, hide: bool, from_tray_menu: bool) {
+    state.config.hide_tray_icon = hide;
+    let _ = state.config.save_default();
+    let check_val = if hide { BST_CHECKED_VAL } else { 0 };
+    unsafe {
+        SendMessageW(
+            state.ui.hide_tray_check,
+            BM_SETCHECK,
+            Some(WPARAM(check_val)),
+            None,
+        );
+    }
+    sync_tray_icon(hwnd, state, !hide);
+    if hide {
+        let s = strings(state.lang);
+        if let Ok(mut snap) = state.snapshot.try_lock() {
+            snap.status_note = s.note_hidden_tray_hint.to_string();
+        }
+        if from_tray_menu {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            show_info_dialog(hwnd, s.hide_tray_dialog_title, s.hide_tray_dialog_body);
+        }
+    }
+}
+
+fn switch_language(hwnd: HWND, state: &mut PanelState, next_pref: UiLanguage) {
+    state.config.language = next_pref;
+    state.lang = next_pref.resolve();
+    let _ = state.config.save_default();
+    let _ = state.cmd_tx.send(UiCommand::SetLanguage(state.lang));
+    apply_language_texts(hwnd, state);
+}
+
+unsafe fn open_tray_context_menu(hwnd: HWND, state: &PanelState) {
+    let s = strings(state.lang);
+    let (mode, rate_hz, bits, virtual_ok) = state
+        .snapshot
+        .try_lock()
+        .map(|snap| {
+            (
+                snap.signal_path.operating_mode,
+                snap.signal_path.hardware_sample_rate_hz,
+                snap.hardware_bit_depth,
+                snap.virtual_connected,
+            )
+        })
+        .unwrap_or((
+            OperatingMode::SilentBypassBitPerfect,
+            state.config.default_hardware_rate_hz,
+            state.config.default_hardware_bit_depth,
+            state.config.virtual_device_id.is_some(),
+        ));
+    let is_auto = matches!(
+        mode,
+        OperatingMode::SilentBypassBitPerfect | OperatingMode::SoftLimitedMixing
+    );
+    let header = format!(
+        "DacLock · {} Hz / {}-bit · {}",
+        rate_hz,
+        bits,
+        mode_label(state.lang, mode, virtual_ok)
+    );
     let items = [
-        (CMD_TRAY_SHOW, "打开 DacLock 控制面板"),
-        (CMD_MODE_AUTO, "自动静音旁路 / 软限幅混音"),
-        (CMD_MODE_FOCUS, "专注免打扰模式"),
-        (CMD_MODE_GAMING, "游戏直通 / 安全待机模式"),
-        (CMD_EXIT, "退出 DacLock（自动还原默认设备）"),
+        TrayMenuItem::Header(header),
+        TrayMenuItem::Separator,
+        TrayMenuItem::Action {
+            id: CMD_TRAY_SHOW,
+            label: s.tray_open_panel.to_string(),
+            checked: false,
+        },
+        TrayMenuItem::Separator,
+        TrayMenuItem::Action {
+            id: CMD_MODE_AUTO,
+            label: s.tray_mode_auto.to_string(),
+            checked: is_auto,
+        },
+        TrayMenuItem::Action {
+            id: CMD_MODE_FOCUS,
+            label: s.tray_mode_focus.to_string(),
+            checked: mode == OperatingMode::FocusExclusive,
+        },
+        TrayMenuItem::Action {
+            id: CMD_MODE_GAMING,
+            label: s.tray_mode_gaming.to_string(),
+            checked: mode == OperatingMode::GamingBypass,
+        },
+        TrayMenuItem::Separator,
+        TrayMenuItem::Action {
+            id: CMD_TRAY_HIDE_ICON,
+            label: s.tray_hide_icon.to_string(),
+            checked: state.config.hide_tray_icon,
+        },
+        TrayMenuItem::Action {
+            id: CMD_TRAY_SWITCH_LANG,
+            label: s.tray_switch_lang.to_string(),
+            checked: false,
+        },
+        TrayMenuItem::Separator,
+        TrayMenuItem::Action {
+            id: CMD_EXIT,
+            label: s.tray_exit.to_string(),
+            checked: false,
+        },
     ];
     unsafe { show_tray_menu(hwnd, &items) };
 }
@@ -384,11 +546,15 @@ fn handle_command(hwnd: HWND, state: &mut PanelState, cmd_id: usize) {
     match cmd_id {
         CMD_TRAY_SHOW => unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
         },
         ID_BTN_REFRESH => populate_device_combos(state),
         ID_BTN_APPLY => apply_selected_devices(state),
-        ID_BTN_DOWNLOAD_VBCABLE => open_vbcable_download(hwnd),
+        ID_BTN_DOWNLOAD_VBCABLE => open_vbcable_download(hwnd, state.lang),
+        ID_BTN_HIDE_TO_BG => unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        },
         ID_RADIO_AUTO | CMD_MODE_AUTO => {
             sync_mode_radios(state, OperatingMode::SilentBypassBitPerfect);
             let _ = state
@@ -408,6 +574,24 @@ fn handle_command(hwnd: HWND, state: &mut PanelState, cmd_id: usize) {
                 .send(UiCommand::SetMode(OperatingMode::GamingBypass));
         }
         ID_CHECK_DUCKING => send_gain_update(state),
+        ID_CHECK_HIDE_TRAY => {
+            let hide = is_checked(state.ui.hide_tray_check);
+            set_hide_tray_icon(hwnd, state, hide, false);
+        }
+        CMD_TRAY_HIDE_ICON => {
+            set_hide_tray_icon(hwnd, state, true, true);
+        }
+        ID_CHECK_START_MINIMIZED => {
+            state.config.start_minimized = is_checked(state.ui.start_min_check);
+            let _ = state.config.save_default();
+        }
+        CMD_TRAY_SWITCH_LANG => {
+            let next = match state.lang {
+                ResolvedLang::ZhCn => UiLanguage::EnUs,
+                ResolvedLang::EnUs => UiLanguage::ZhCn,
+            };
+            switch_language(hwnd, state, next);
+        }
         CMD_EXIT => {
             state.shutdown_requested.store(true, Ordering::Release);
             unsafe { PostQuitMessage(0) };
@@ -424,13 +608,25 @@ unsafe extern "system" fn panel_wnd_proc(
 ) -> LRESULT {
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PanelState;
     match msg {
+        WM_SHOW_PANEL => {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_TRAY_CALLBACK => {
             let event = lparam.0 as u32;
             if event == WM_RBUTTONUP {
-                unsafe { open_tray_context_menu(hwnd) };
+                if !state_ptr.is_null() {
+                    let state = unsafe { &*state_ptr };
+                    unsafe { open_tray_context_menu(hwnd, state) };
+                }
             } else if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
                     let _ = SetForegroundWindow(hwnd);
                 }
             }
@@ -443,6 +639,16 @@ unsafe extern "system" fn panel_wnd_proc(
                 let notify_code = (wparam.0 >> 16) & 0xFFFF;
                 if cmd_id == ID_COMBO_PHYSICAL && notify_code == CBN_SELCHANGE_CODE {
                     populate_format_combo(state);
+                } else if cmd_id == ID_COMBO_LANGUAGE && notify_code == CBN_SELCHANGE_CODE {
+                    let sel = unsafe {
+                        SendMessageW(state.ui.language_combo, CB_GETCURSEL, None, None).0
+                    };
+                    let next = match sel {
+                        1 => UiLanguage::ZhCn,
+                        2 => UiLanguage::EnUs,
+                        _ => UiLanguage::Auto,
+                    };
+                    switch_language(hwnd, state, next);
                 } else {
                     handle_command(hwnd, state, cmd_id);
                 }
@@ -496,17 +702,20 @@ pub fn run_control_panel(
         let _ = InitCommonControlsEx(&icc);
     }
 
-    let class_name = to_wide_null("DacLockControlPanelClass");
-    let window_title = to_wide_null("DacLock 控制面板 — Windows 动态采样率音频宿主");
+    let lang = config.language.resolve();
+    let s = strings(lang);
+    let class_name = to_wide_null(PANEL_CLASS_NAME);
+    let window_title = to_wide_null(s.window_title);
     let font_face = to_wide_null("Microsoft YaHei UI");
-    let trackbar_class = "msctls_trackbar32";
-    let _ = TRACKBAR_CLASSW;
 
     unsafe {
+        let big_icon = load_app_icon(32);
+        let small_icon = load_app_icon(16);
         let wnd_class = WNDCLASSW {
             lpfnWndProc: Some(panel_wnd_proc),
             lpszClassName: PCWSTR(class_name.as_ptr()),
-            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut _),
+            hIcon: big_icon,
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut _),
             ..Default::default()
         };
         RegisterClassW(&wnd_class);
@@ -520,7 +729,7 @@ pub fn run_control_panel(
             WINDOW_EX_STYLE::default(),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(window_title.as_ptr()),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             pos_x,
             pos_y,
             WINDOW_W,
@@ -530,6 +739,19 @@ pub fn run_control_panel(
             None,
             None,
         )?;
+
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(big_icon.0 as isize)),
+        );
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(small_icon.0 as isize)),
+        );
 
         let font = CreateFontW(
             -15,
@@ -548,270 +770,16 @@ pub fn run_control_panel(
             PCWSTR(font_face.as_ptr()),
         );
 
-        let _ = create_control(
-            hwnd,
-            "BUTTON",
-            "实时音频链路状态",
-            WINDOW_STYLE(BS_GROUPBOX as u32),
-            Rect(18, 12, 568, 118),
-            0,
-            font,
-        );
-        let status_mode_hwnd = create_control(
-            hwnd,
-            "STATIC",
-            "运行模式：正在初始化...",
-            WINDOW_STYLE(0),
-            Rect(32, 34, 540, 22),
-            ID_STATUS_MODE,
-            font,
-        );
-        let status_hw_hwnd = create_control(
-            hwnd,
-            "STATIC",
-            "硬件独占：--",
-            WINDOW_STYLE(0),
-            Rect(32, 58, 540, 22),
-            ID_STATUS_HW,
-            font,
-        );
-        let status_src_hwnd = create_control(
-            hwnd,
-            "STATIC",
-            "当前音源：--",
-            WINDOW_STYLE(0),
-            Rect(32, 82, 540, 22),
-            ID_STATUS_SRC,
-            font,
-        );
-        let status_note_hwnd = create_control(
-            hwnd,
-            "STATIC",
-            "状态提示：--",
-            WINDOW_STYLE(0),
-            Rect(32, 104, 540, 22),
-            ID_STATUS_NOTE,
-            font,
-        );
-
-        let _ = create_control(
-            hwnd,
-            "BUTTON",
-            "音频设备与默认硬件格式",
-            WINDOW_STYLE(BS_GROUPBOX as u32),
-            Rect(18, 140, 568, 178),
-            0,
-            font,
-        );
-        let _ = create_control(
-            hwnd,
-            "STATIC",
-            "物理 DAC：",
-            WINDOW_STYLE(0),
-            Rect(32, 168, 92, 24),
-            0,
-            font,
-        );
-        let physical_combo = create_control(
-            hwnd,
-            "COMBOBOX",
-            "",
-            WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
-            Rect(128, 164, 444, 220),
-            ID_COMBO_PHYSICAL,
-            font,
-        );
-        let _ = create_control(
-            hwnd,
-            "STATIC",
-            "虚拟声卡：",
-            WINDOW_STYLE(0),
-            Rect(32, 200, 92, 24),
-            0,
-            font,
-        );
-        let virtual_combo = create_control(
-            hwnd,
-            "COMBOBOX",
-            "",
-            WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
-            Rect(128, 196, 444, 220),
-            ID_COMBO_VIRTUAL,
-            font,
-        );
-        let _ = create_control(
-            hwnd,
-            "STATIC",
-            "默认格式：",
-            WINDOW_STYLE(0),
-            Rect(32, 232, 92, 24),
-            0,
-            font,
-        );
-        let format_combo = create_control(
-            hwnd,
-            "COMBOBOX",
-            "",
-            WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP,
-            Rect(128, 228, 230, 240),
-            ID_COMBO_FORMAT,
-            font,
-        );
-        let auto_route_check = create_control(
-            hwnd,
-            "BUTTON",
-            "接管时自动将 Windows 默认播放设备切换至虚拟声卡",
-            WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-            Rect(32, 260, 520, 22),
-            ID_CHECK_AUTO_ROUTE,
-            font,
-        );
-        let _ = create_control(
-            hwnd,
-            "BUTTON",
-            "刷新设备",
-            WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-            Rect(32, 286, 110, 26),
-            ID_BTN_REFRESH,
-            font,
-        );
-        let _ = create_control(
-            hwnd,
-            "BUTTON",
-            "应用并接管",
-            WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-            Rect(154, 286, 130, 26),
-            ID_BTN_APPLY,
-            font,
-        );
-        let _ = create_control(
-            hwnd,
-            "BUTTON",
-            "下载虚拟声卡 (VB-CABLE)...",
-            WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
-            Rect(296, 286, 276, 26),
-            ID_BTN_DOWNLOAD_VBCABLE,
-            font,
-        );
-
-        let _ = create_control(
-            hwnd,
-            "BUTTON",
-            "运行模式（点击关闭将隐藏至右下角系统托盘）",
-            WINDOW_STYLE(BS_GROUPBOX as u32),
-            Rect(18, 328, 568, 102),
-            0,
-            font,
-        );
-        let radio_auto = create_control(
-            hwnd,
-            "BUTTON",
-            "自动模式：系统无声时原码直通 / 发声时防削波软限幅混音",
-            WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP,
-            Rect(32, 352, 536, 22),
-            ID_RADIO_AUTO,
-            font,
-        );
-        let radio_focus = create_control(
-            hwnd,
-            "BUTTON",
-            "专注免打扰：屏蔽系统回环副流，强制锁定音乐原码直通",
-            WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-            Rect(32, 378, 536, 22),
-            ID_RADIO_FOCUS,
-            font,
-        );
-        let radio_gaming = create_control(
-            hwnd,
-            "BUTTON",
-            "游戏直通 / 安全待机：释放独占锁并还原系统默认播放设备",
-            WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-            Rect(32, 404, 536, 22),
-            ID_RADIO_GAMING,
-            font,
-        );
-
-        let _ = create_control(
-            hwnd,
-            "BUTTON",
-            "混音增益与系统发声闪避",
-            WINDOW_STYLE(BS_GROUPBOX as u32),
-            Rect(18, 438, 568, 96),
-            0,
-            font,
-        );
-        let _ = create_control(
-            hwnd,
-            "STATIC",
-            "音乐主音量：",
-            WINDOW_STYLE(0),
-            Rect(32, 462, 96, 22),
-            0,
-            font,
-        );
-        let primary_slider = create_control(
-            hwnd,
-            trackbar_class,
-            "",
-            WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
-            Rect(130, 458, 340, 26),
-            ID_SLIDER_PRIMARY,
-            font,
-        );
-        let primary_label = create_control(
-            hwnd,
-            "STATIC",
-            &format!("{:>3.0} dB", config.primary_gain_db),
-            WINDOW_STYLE(0),
-            Rect(480, 462, 86, 22),
-            ID_LABEL_PRIMARY,
-            font,
-        );
-        let _ = create_control(
-            hwnd,
-            "STATIC",
-            "系统副音量：",
-            WINDOW_STYLE(0),
-            Rect(32, 488, 96, 22),
-            0,
-            font,
-        );
-        let system_slider = create_control(
-            hwnd,
-            trackbar_class,
-            "",
-            WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
-            Rect(130, 484, 340, 26),
-            ID_SLIDER_SYSTEM,
-            font,
-        );
-        let system_label = create_control(
-            hwnd,
-            "STATIC",
-            &format!("{:>3.0} dB", config.system_gain_db),
-            WINDOW_STYLE(0),
-            Rect(480, 488, 86, 22),
-            ID_LABEL_SYSTEM,
-            font,
-        );
-        let ducking_check = create_control(
-            hwnd,
-            "BUTTON",
-            "系统发声时自动闪避压低音乐音量 (-12 dB)",
-            WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-            Rect(32, 512, 400, 20),
-            ID_CHECK_DUCKING,
-            font,
-        );
+        let ui = create_panel_controls(hwnd, font, s, &config);
 
         SendMessageW(
-            primary_slider,
+            ui.primary_slider,
             TBM_SETRANGE,
             Some(WPARAM(1)),
             Some(LPARAM(24 << 16)),
         );
         SendMessageW(
-            primary_slider,
+            ui.primary_slider,
             TBM_SETPOS,
             Some(WPARAM(1)),
             Some(LPARAM(
@@ -819,13 +787,13 @@ pub fn run_control_panel(
             )),
         );
         SendMessageW(
-            system_slider,
+            ui.system_slider,
             TBM_SETRANGE,
             Some(WPARAM(1)),
             Some(LPARAM(36 << 16)),
         );
         SendMessageW(
-            system_slider,
+            ui.system_slider,
             TBM_SETPOS,
             Some(WPARAM(1)),
             Some(LPARAM(
@@ -834,7 +802,7 @@ pub fn run_control_panel(
         );
         if config.auto_route_default_device {
             SendMessageW(
-                auto_route_check,
+                ui.auto_route_check,
                 BM_SETCHECK,
                 Some(WPARAM(BST_CHECKED_VAL)),
                 None,
@@ -842,7 +810,23 @@ pub fn run_control_panel(
         }
         if config.ducking_enabled {
             SendMessageW(
-                ducking_check,
+                ui.ducking_check,
+                BM_SETCHECK,
+                Some(WPARAM(BST_CHECKED_VAL)),
+                None,
+            );
+        }
+        if config.hide_tray_icon {
+            SendMessageW(
+                ui.hide_tray_check,
+                BM_SETCHECK,
+                Some(WPARAM(BST_CHECKED_VAL)),
+                None,
+            );
+        }
+        if config.start_minimized {
+            SendMessageW(
+                ui.start_min_check,
                 BM_SETCHECK,
                 Some(WPARAM(BST_CHECKED_VAL)),
                 None,
@@ -851,54 +835,38 @@ pub fn run_control_panel(
 
         let initial_mode = snapshot
             .lock()
-            .map(|s| s.signal_path.operating_mode)
-            .unwrap_or(OperatingMode::GamingBypass);
+            .map(|snap| snap.signal_path.operating_mode)
+            .unwrap_or(OperatingMode::SilentBypassBitPerfect);
+        let start_hidden = config.start_minimized || config.hide_tray_icon;
+        let show_tray_initially = !config.hide_tray_icon;
 
         let mut panel_state = Box::new(PanelState {
             cmd_tx,
             snapshot,
             shutdown_requested,
             config,
+            lang,
+            tray_icon_visible: false,
+            tray_icon: small_icon,
             endpoints: Vec::new(),
             supported_formats: Vec::new(),
             font,
-            status_mode_hwnd,
-            status_hw_hwnd,
-            status_src_hwnd,
-            status_note_hwnd,
-            physical_combo,
-            virtual_combo,
-            format_combo,
-            auto_route_check,
-            radio_auto,
-            radio_focus,
-            radio_gaming,
-            primary_slider,
-            primary_label,
-            system_slider,
-            system_label,
-            ducking_check,
+            ui,
         });
+        populate_language_combo(&panel_state);
         populate_device_combos(&mut panel_state);
         sync_mode_radios(&panel_state, initial_mode);
         if let Ok(snap) = panel_state.snapshot.try_lock() {
             render_status_fields(&panel_state, &snap);
         }
+        sync_tray_icon(hwnd, &mut panel_state, show_tray_initially);
 
         let raw_state = Box::into_raw(panel_state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_state as isize);
 
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: TRAY_UID,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: WM_TRAY_CALLBACK,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
-            ..Default::default()
-        };
-        fill_tip(&mut nid.szTip, "DacLock 动态采样率音频宿主");
-        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        if !start_hidden {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
         let _ = SetTimer(Some(hwnd), TIMER_REFRESH_ID, TIMER_REFRESH_MS, None);
 
         let mut msg = MSG::default();
@@ -907,7 +875,8 @@ pub fn run_control_panel(
             DispatchMessageW(&msg);
         }
 
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        let state_ref = &mut *raw_state;
+        sync_tray_icon(hwnd, state_ref, false);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let recovered = Box::from_raw(raw_state);
         let _ = DeleteObject(HGDIOBJ(recovered.font.0));

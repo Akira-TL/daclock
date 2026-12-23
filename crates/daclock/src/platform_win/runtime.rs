@@ -14,6 +14,7 @@ use windows::core::BOOL;
 use crate::engine::DacLockEngine;
 use crate::host_config::HostConfig;
 use crate::host_service::handle_control_request;
+use crate::i18n::{ResolvedLang, strings};
 use crate::platform_win::policy_config;
 use crate::platform_win::tray::{UiCommand, UiSnapshot, run_control_panel};
 use crate::platform_win::wasapi::{
@@ -106,7 +107,7 @@ struct SelectedEndpoints {
     virtual_id: Option<String>,
 }
 
-fn select_endpoints(config: &HostConfig) -> Result<SelectedEndpoints, String> {
+fn select_endpoints(config: &HostConfig, lang: ResolvedLang) -> Result<SelectedEndpoints, String> {
     let endpoints = enumerate_render_endpoints().map_err(|err| err.to_string())?;
     let default_id = default_render_endpoint_id().map_err(|err| err.to_string())?;
 
@@ -163,7 +164,7 @@ fn select_endpoints(config: &HostConfig) -> Result<SelectedEndpoints, String> {
                 })
                 .map(|ep| ep.id.clone())
         })
-        .ok_or_else(|| "未找到可用的物理 DAC 播放设备".to_string())?;
+        .ok_or_else(|| strings(lang).err_no_physical_dac.to_string())?;
 
     Ok(SelectedEndpoints {
         physical_id,
@@ -203,7 +204,8 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
     }
-    let selected = select_endpoints(&config)?;
+    let mut active_lang = config.language.resolve();
+    let selected = select_endpoints(&config, active_lang)?;
     let has_virtual = selected.virtual_id.is_some();
     config.physical_device_id = Some(selected.physical_id.clone());
     config.virtual_device_id = selected.virtual_id.clone();
@@ -227,11 +229,11 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
     let mut ring_consumer = ring_host.consumer().map_err(|err| err.to_string())?;
 
     let shutdown_requested = Arc::new(AtomicBool::new(false));
+    let s_init = strings(active_lang);
     let initial_note = if has_virtual {
-        "已接管虚拟声卡与物理 DAC 独占输出，等待音频客户端接入。".to_string()
+        s_init.note_ready_auto.to_string()
     } else {
-        "未检测到虚拟声卡，已自动进入安全待机（未锁死 DAC），请点击下方按钮下载安装 VB-CABLE。"
-            .to_string()
+        s_init.note_missing_virtual.to_string()
     };
     let snapshot = Arc::new(Mutex::new(UiSnapshot {
         signal_path: SignalPathState {
@@ -337,6 +339,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                             {
                                 Ok(()) => {
                                     let active_bits = engine.backend().active_bit_depth();
+                                    let s = strings(active_lang);
                                     if let Err(err) =
                                         engine.set_default_hardware_rate(default_rate_hz)
                                     {
@@ -345,7 +348,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                                             engine.signal_path(),
                                             active_bits,
                                             has_v,
-                                            Some(&format!("设置默认采样率失败：{err}")),
+                                            Some(&format!("{}{err}", s.note_rate_failed)),
                                         );
                                     } else if has_v {
                                         match engine.set_mode(OperatingMode::SilentBypassBitPerfect)
@@ -355,16 +358,14 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                                                 state,
                                                 engine.backend().active_bit_depth(),
                                                 true,
-                                                Some(
-                                                    "设备与默认格式已生效，物理 DAC 独占与虚拟声卡环回已启动。",
-                                                ),
+                                                Some(s.note_applied_active),
                                             ),
                                             Err(err) => update_snapshot(
                                                 &audio_snapshot,
                                                 engine.signal_path(),
                                                 active_bits,
                                                 true,
-                                                Some(&format!("启动独占输出失败：{err}")),
+                                                Some(&format!("{}{err}", s.note_exclusive_failed)),
                                             ),
                                         }
                                     } else {
@@ -373,35 +374,51 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                                             engine.signal_path(),
                                             active_bits,
                                             false,
-                                            Some(
-                                                "未选择虚拟声卡，保持安全待机状态（不锁死 DAC）。",
-                                            ),
+                                            Some(s.note_applied_standby),
                                         );
                                     }
                                 }
                                 Err(err) => {
+                                    let s = strings(active_lang);
                                     update_snapshot(
                                         &audio_snapshot,
                                         engine.signal_path(),
                                         engine.backend().active_bit_depth(),
                                         false,
-                                        Some(&format!("切换设备失败：{err}")),
+                                        Some(&format!("{}{err}", s.note_device_switch_failed)),
                                     );
                                 }
                             }
                         }
                         UiCommand::SetMode(mode) => {
                             let _ = engine.set_mode(mode);
+                            let s = strings(active_lang);
                             update_snapshot(
                                 &audio_snapshot,
                                 engine.signal_path(),
                                 engine.backend().active_bit_depth(),
                                 engine.backend().virtual_device_id().is_some(),
-                                Some("已更新运行模式。"),
+                                Some(s.note_mode_updated),
                             );
                         }
                         UiCommand::SetGain(gain) => {
                             let _ = engine.set_gain_and_ducking(gain);
+                        }
+                        UiCommand::SetLanguage(lang) => {
+                            active_lang = lang;
+                            let s = strings(active_lang);
+                            let note = if engine.backend().virtual_device_id().is_some() {
+                                s.note_ready_auto
+                            } else {
+                                s.note_missing_virtual
+                            };
+                            update_snapshot(
+                                &audio_snapshot,
+                                engine.signal_path(),
+                                engine.backend().active_bit_depth(),
+                                engine.backend().virtual_device_id().is_some(),
+                                Some(note),
+                            );
                         }
                     },
                     EngineCommand::ClientDisconnected => {
@@ -422,12 +439,13 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                     active_primary,
                 );
                 if let Err(err) = engine.process_block(&pcm_buf[..block_len]) {
+                    let s = strings(active_lang);
                     update_snapshot(
                         &audio_snapshot,
                         engine.signal_path(),
                         engine.backend().active_bit_depth(),
                         engine.backend().virtual_device_id().is_some(),
-                        Some(&format!("音频渲染错误：{err}")),
+                        Some(&format!("{}{err}", s.note_render_error)),
                     );
                     thread::sleep(Duration::from_millis(50));
                 }
