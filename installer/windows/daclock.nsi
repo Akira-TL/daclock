@@ -15,6 +15,9 @@ Unicode True
 !ifndef ICON_PATH
   !define ICON_PATH "..\..\assets\daclock.ico"
 !endif
+!ifndef EMBED_VBCABLE
+  !define EMBED_VBCABLE "1"
+!endif
 
 Name "DacLock ${APP_VERSION}"
 OutFile "${OUT_FILE}"
@@ -50,8 +53,9 @@ Section "DacLock 音频宿主主程序 / Core Host (Required)" SecCore
     DetailPrint "检测到已安装版本 DacLock $0，正在升级至 ${APP_VERSION}..."
   ${EndIf}
 
-  nsExec::Exec /TIMEOUT=2500 'cmd /C taskkill /F /IM daclock.exe >nul 2>&1'
-  Sleep 200
+  IfSilent +3 0
+    nsExec::Exec /TIMEOUT=2000 '"$SYSDIR\taskkill.exe" /F /IM daclock.exe'
+    Sleep 200
 
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\daclock.exe"
@@ -80,6 +84,7 @@ Section "开机自启（静默后台常驻）/ Start with Windows (Background)" 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DacLock" '"$INSTDIR\daclock.exe" --background'
 SectionEnd
 
+!if "${EMBED_VBCABLE}" == "1"
 Section "VB-Cable 虚拟声卡驱动 / Virtual Cable Driver" SecVirtualAudio
   ClearErrors
   ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\VBAudioVACWDM" "ImagePath"
@@ -93,19 +98,23 @@ Section "VB-Cable 虚拟声卡驱动 / Virtual Cable Driver" SecVirtualAudio
     nsExec::ExecToLog '"$PLUGINSDIR\vbcable\VBCABLE_Setup_x64.exe" -i -h'
   ${EndIf}
 SectionEnd
+!endif
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "安装或覆盖升级 DacLock 动态采样率音频宿主，并注册开始菜单与卸载入口。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecAutoStart} "登录 Windows 后自动在后台静默启动 DacLock，不弹出控制面板窗口。"
+!if "${EMBED_VBCABLE}" == "1"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecVirtualAudio} "离线内置 VB-Cable 虚拟声卡驱动；系统已安装时自动跳过。"
+!endif
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
   IfFileExists "$INSTDIR\daclock.exe" 0 +3
     nsExec::Exec /TIMEOUT=1500 '"$INSTDIR\daclock.exe" --quit'
     Sleep 300
-  nsExec::Exec /TIMEOUT=2500 'cmd /C taskkill /F /IM daclock.exe >nul 2>&1'
-  Sleep 200
+  IfSilent +3 0
+    nsExec::Exec /TIMEOUT=2000 '"$SYSDIR\taskkill.exe" /F /IM daclock.exe'
+    Sleep 200
 
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DacLock"
   Delete "$SMPROGRAMS\DacLock\DacLock.lnk"
