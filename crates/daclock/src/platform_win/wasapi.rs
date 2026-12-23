@@ -38,8 +38,10 @@ const CANDIDATE_RATES_HZ: [u32; 8] = [
     44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000,
 ];
 const EXCLUSIVE_WAIT_TIMEOUT_MS: u32 = 100;
-const JITTER_PREFILL_MS: usize = 30;
-const JITTER_MAX_MS: usize = 120;
+const EXCLUSIVE_MIN_PERIOD_HNS: i64 = 150_000;
+const JITTER_PREFILL_MS: usize = 8;
+const JITTER_MAX_MS: usize = 60;
+const JITTER_RESET_EMPTY_READS: u32 = 6;
 
 pub struct EndpointInfo {
     pub id: String,
@@ -56,32 +58,44 @@ pub struct ExclusiveFormatOption {
 enum ExclusiveSampleLayout {
     Pcm32,
     Pcm24In32,
+    Pcm24Packed,
     Pcm16,
 }
 
 fn layout_bits(layout: ExclusiveSampleLayout) -> u16 {
     match layout {
         ExclusiveSampleLayout::Pcm32 => 32,
-        ExclusiveSampleLayout::Pcm24In32 => 24,
+        ExclusiveSampleLayout::Pcm24In32 | ExclusiveSampleLayout::Pcm24Packed => 24,
         ExclusiveSampleLayout::Pcm16 => 16,
     }
 }
 
-fn preferred_layout_order(preferred_bits: u16) -> [ExclusiveSampleLayout; 3] {
+fn layout_bytes_per_sample(layout: ExclusiveSampleLayout) -> usize {
+    match layout {
+        ExclusiveSampleLayout::Pcm32 | ExclusiveSampleLayout::Pcm24In32 => 4,
+        ExclusiveSampleLayout::Pcm24Packed => 3,
+        ExclusiveSampleLayout::Pcm16 => 2,
+    }
+}
+
+fn preferred_layout_order(preferred_bits: u16) -> [ExclusiveSampleLayout; 4] {
     match preferred_bits {
         16 => [
             ExclusiveSampleLayout::Pcm16,
             ExclusiveSampleLayout::Pcm24In32,
+            ExclusiveSampleLayout::Pcm24Packed,
             ExclusiveSampleLayout::Pcm32,
         ],
         24 => [
             ExclusiveSampleLayout::Pcm24In32,
+            ExclusiveSampleLayout::Pcm24Packed,
             ExclusiveSampleLayout::Pcm32,
             ExclusiveSampleLayout::Pcm16,
         ],
         _ => [
             ExclusiveSampleLayout::Pcm32,
             ExclusiveSampleLayout::Pcm24In32,
+            ExclusiveSampleLayout::Pcm24Packed,
             ExclusiveSampleLayout::Pcm16,
         ],
     }
@@ -95,6 +109,7 @@ fn build_exclusive_format(
     let (container_bits, valid_bits) = match layout {
         ExclusiveSampleLayout::Pcm32 => (32u16, 32u16),
         ExclusiveSampleLayout::Pcm24In32 => (32u16, 24u16),
+        ExclusiveSampleLayout::Pcm24Packed => (24u16, 24u16),
         ExclusiveSampleLayout::Pcm16 => (16u16, 16u16),
     };
     let block_align = channels * (container_bits / 8);
@@ -249,17 +264,25 @@ pub fn probe_device_exclusive_formats(device_id: &str) -> Vec<ExclusiveFormatOpt
     };
     let mut options = Vec::new();
     for rate in CANDIDATE_RATES_HZ {
-        for layout in [
-            ExclusiveSampleLayout::Pcm16,
-            ExclusiveSampleLayout::Pcm24In32,
-            ExclusiveSampleLayout::Pcm32,
-        ] {
-            if is_layout_supported(&client, rate, 2, layout) {
-                options.push(ExclusiveFormatOption {
-                    sample_rate_hz: rate,
-                    bit_depth: layout_bits(layout),
-                });
-            }
+        if is_layout_supported(&client, rate, 2, ExclusiveSampleLayout::Pcm16) {
+            options.push(ExclusiveFormatOption {
+                sample_rate_hz: rate,
+                bit_depth: 16,
+            });
+        }
+        if is_layout_supported(&client, rate, 2, ExclusiveSampleLayout::Pcm24In32)
+            || is_layout_supported(&client, rate, 2, ExclusiveSampleLayout::Pcm24Packed)
+        {
+            options.push(ExclusiveFormatOption {
+                sample_rate_hz: rate,
+                bit_depth: 24,
+            });
+        }
+        if is_layout_supported(&client, rate, 2, ExclusiveSampleLayout::Pcm32) {
+            options.push(ExclusiveFormatOption {
+                sample_rate_hz: rate,
+                bit_depth: 32,
+            });
         }
     }
     options
@@ -291,18 +314,20 @@ struct LoopbackJitterBuffer {
     prefill_samples: usize,
     max_samples: usize,
     primed: bool,
+    empty_reads: u32,
 }
 
 impl LoopbackJitterBuffer {
     fn new(sample_rate_hz: u32) -> Self {
         let samples_per_ms = (sample_rate_hz as usize * 2) / 1000;
-        let prefill_samples = (samples_per_ms * JITTER_PREFILL_MS).max(512);
-        let max_samples = (samples_per_ms * JITTER_MAX_MS).max(prefill_samples * 3);
+        let prefill_samples = (samples_per_ms * JITTER_PREFILL_MS).max(256);
+        let max_samples = (samples_per_ms * JITTER_MAX_MS).max(prefill_samples * 4);
         Self {
             queue: VecDeque::with_capacity(max_samples),
             prefill_samples,
             max_samples,
             primed: false,
+            empty_reads: 0,
         }
     }
 
@@ -313,6 +338,7 @@ impl LoopbackJitterBuffer {
         }
         self.queue.push_back(left);
         self.queue.push_back(right);
+        self.empty_reads = 0;
         if !self.primed && self.queue.len() >= self.prefill_samples {
             self.primed = true;
         }
@@ -323,15 +349,33 @@ impl LoopbackJitterBuffer {
             output.fill(0);
             return output.len();
         }
+        if self.queue.is_empty() {
+            output.fill(0);
+            self.empty_reads = self.empty_reads.saturating_add(1);
+            if self.empty_reads >= JITTER_RESET_EMPTY_READS {
+                self.primed = false;
+                self.empty_reads = 0;
+            }
+            return output.len();
+        }
+        self.empty_reads = 0;
         if self.queue.len() < output.len() {
-            let avail = self.queue.len();
+            let avail = self.queue.len() & !1;
             for slot in &mut output[..avail] {
                 *slot = self.queue.pop_front().unwrap_or(0);
             }
-            output[avail..].fill(0);
-            if self.queue.is_empty() {
-                self.primed = false;
+            let fade_frames = (avail / 2).min(16);
+            if fade_frames > 1 {
+                let start = avail - fade_frames * 2;
+                for frame in 0..fade_frames {
+                    let scale =
+                        f64::from((fade_frames - 1 - frame) as u32) / f64::from(fade_frames as u32);
+                    let idx = start + frame * 2;
+                    output[idx] = (f64::from(output[idx]) * scale) as i32;
+                    output[idx + 1] = (f64::from(output[idx + 1]) * scale) as i32;
+                }
             }
+            output[avail..].fill(0);
             return output.len();
         }
         for slot in output.iter_mut() {
@@ -623,6 +667,10 @@ impl WasapiAudioBackend {
             .map_or(self.preferred_bit_depth, |s| layout_bits(s.layout))
     }
 
+    pub fn exclusive_block_samples(&self) -> Option<usize> {
+        self.exclusive.as_ref().map(|s| s.pending.len())
+    }
+
     pub fn set_preferred_bit_depth(&mut self, bits: u16) {
         self.preferred_bit_depth = bits;
     }
@@ -668,8 +716,38 @@ fn init_exclusive_client(
         client
             .GetDevicePeriod(Some(&mut default_period), Some(&mut min_period))
             .map_err(|e| BackendError::Platform(format!("GetDevicePeriod: {e}")))?;
-        let period = default_period.max(min_period);
+        let base_period = default_period.max(min_period);
+        let target_period = base_period.max(EXCLUSIVE_MIN_PERIOD_HNS);
         let fmt = build_exclusive_format(sample_rate_hz, channels, layout);
+        match try_init_exclusive_with_period(device, client, sample_rate_hz, &fmt, target_period) {
+            Ok(ready) => Ok((ready, layout)),
+            Err(_) if target_period != base_period => {
+                let fallback_client: IAudioClient =
+                    device.Activate(CLSCTX_ALL, None).map_err(|e| {
+                        BackendError::Platform(format!("exclusive fallback Activate: {e}"))
+                    })?;
+                let ready = try_init_exclusive_with_period(
+                    device,
+                    fallback_client,
+                    sample_rate_hz,
+                    &fmt,
+                    base_period,
+                )?;
+                Ok((ready, layout))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+unsafe fn try_init_exclusive_with_period(
+    device: &IMMDevice,
+    client: IAudioClient,
+    sample_rate_hz: u32,
+    fmt: &WAVEFORMATEXTENSIBLE,
+    period: i64,
+) -> Result<IAudioClient, BackendError> {
+    unsafe {
         match client.Initialize(
             AUDCLNT_SHAREMODE_EXCLUSIVE,
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
@@ -678,7 +756,7 @@ fn init_exclusive_client(
             &fmt.Format as *const WAVEFORMATEX,
             None,
         ) {
-            Ok(()) => Ok((client, layout)),
+            Ok(()) => Ok(client),
             Err(err) if err.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
                 let aligned_frames = client
                     .GetBufferSize()
@@ -700,7 +778,7 @@ fn init_exclusive_client(
                         None,
                     )
                     .map_err(|e| BackendError::Platform(format!("exclusive re-Initialize: {e}")))?;
-                Ok((client2, layout))
+                Ok(client2)
             }
             Err(err) => Err(BackendError::Platform(format!(
                 "exclusive Initialize: {err}"
@@ -712,6 +790,7 @@ fn init_exclusive_client(
 fn flush_one_exclusive_buffer(stream: &mut ExclusiveStream) -> Result<(), BackendError> {
     let wait_res = unsafe { WaitForSingleObject(stream.event, EXCLUSIVE_WAIT_TIMEOUT_MS) };
     if wait_res != WAIT_OBJECT_0 {
+        stream.pending_len = 0;
         return Ok(());
     }
     let frames = stream.buffer_frames;
@@ -730,6 +809,16 @@ fn flush_one_exclusive_buffer(stream: &mut ExclusiveStream) -> Result<(), Backen
                 let dst = slice::from_raw_parts_mut(raw_ptr as *mut i32, total_samples);
                 for (out, &src) in dst.iter_mut().zip(stream.pending.iter()) {
                     *out = src & !0xFF;
+                }
+            }
+            ExclusiveSampleLayout::Pcm24Packed => {
+                let dst = slice::from_raw_parts_mut(raw_ptr, total_samples * 3);
+                for (idx, &src) in stream.pending.iter().enumerate() {
+                    let bytes = src.to_le_bytes();
+                    let base = idx * 3;
+                    dst[base] = bytes[1];
+                    dst[base + 1] = bytes[2];
+                    dst[base + 2] = bytes[3];
                 }
             }
             ExclusiveSampleLayout::Pcm16 => {
@@ -782,11 +871,7 @@ impl AudioBackend for WasapiAudioBackend {
             let prime_ptr = render
                 .GetBuffer(buffer_frames)
                 .map_err(|e| BackendError::Platform(format!("prime GetBuffer: {e}")))?;
-            let bytes_per_sample = if layout == ExclusiveSampleLayout::Pcm16 {
-                2usize
-            } else {
-                4usize
-            };
+            let bytes_per_sample = layout_bytes_per_sample(layout);
             std::ptr::write_bytes(
                 prime_ptr,
                 0,

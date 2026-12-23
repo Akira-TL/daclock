@@ -27,6 +27,71 @@ unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
     BOOL(1)
 }
 
+const MAX_AUDIO_BLOCK_SAMPLES: usize = 3840;
+const MIN_AUDIO_BLOCK_SAMPLES: usize = 256;
+const RING_FILL_WAIT_BUDGET: Duration = Duration::from_millis(4);
+const RING_FILL_POLL_STEP: Duration = Duration::from_micros(300);
+
+fn select_block_samples(hw_block_samples: Option<usize>) -> usize {
+    let raw = hw_block_samples.unwrap_or(960);
+    let clamped = raw.clamp(MIN_AUDIO_BLOCK_SAMPLES, MAX_AUDIO_BLOCK_SAMPLES);
+    (clamped & !1).max(2)
+}
+
+fn fade_out_tail_stereo(buf: &mut [i32], valid_len: usize) {
+    let aligned = valid_len & !1;
+    let fade_frames = (aligned / 2).min(32);
+    if fade_frames <= 1 {
+        return;
+    }
+    let start = aligned - fade_frames * 2;
+    for frame in 0..fade_frames {
+        let scale = f64::from((fade_frames - 1 - frame) as u32) / f64::from(fade_frames as u32);
+        let idx = start + frame * 2;
+        buf[idx] = (f64::from(buf[idx]) * scale) as i32;
+        buf[idx + 1] = (f64::from(buf[idx + 1]) * scale) as i32;
+    }
+}
+
+fn read_primary_block(
+    ring_consumer: &mut daclock_ipc::RingConsumer,
+    dst: &mut [i32],
+    active_primary: bool,
+) {
+    if !active_primary {
+        let _ = ring_consumer.read(dst);
+        dst.fill(0);
+        return;
+    }
+    let mut filled = 0usize;
+    let deadline = Instant::now() + RING_FILL_WAIT_BUDGET;
+    while filled < dst.len() {
+        let outcome = ring_consumer.read(&mut dst[filled..]);
+        if outcome.generation_changed {
+            if outcome.read > 0 && filled > 0 {
+                dst.copy_within(filled..filled + outcome.read, 0);
+            }
+            filled = outcome.read;
+        } else {
+            filled += outcome.read;
+        }
+        if filled >= dst.len() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(RING_FILL_POLL_STEP);
+    }
+    let aligned = filled & !1;
+    if aligned < dst.len() {
+        if aligned > 0 {
+            fade_out_tail_stereo(dst, aligned);
+        }
+        dst[aligned..].fill(0);
+    }
+}
+
 enum EngineCommand {
     Control {
         request: ControlRequest,
@@ -242,7 +307,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
         if engine.backend().virtual_device_id().is_none() {
             let _ = engine.set_mode(OperatingMode::GamingBypass);
         }
-        let mut pcm_buf = vec![0i32; 960].into_boxed_slice();
+        let mut pcm_buf = vec![0i32; MAX_AUDIO_BLOCK_SAMPLES].into_boxed_slice();
         let mut last_ui_sync = Instant::now();
 
         while !audio_shutdown.load(Ordering::Acquire) && !CTRL_SHUTDOWN.load(Ordering::Acquire) {
@@ -349,11 +414,14 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
             if sp.operating_mode == OperatingMode::GamingBypass {
                 thread::sleep(Duration::from_millis(25));
             } else {
-                let outcome = ring_consumer.read(&mut pcm_buf);
-                if outcome.read < pcm_buf.len() {
-                    pcm_buf[outcome.read..].fill(0);
-                }
-                if let Err(err) = engine.process_block(&pcm_buf) {
+                let block_len = select_block_samples(engine.backend().exclusive_block_samples());
+                let active_primary = sp.client_connected && !engine.is_paused();
+                read_primary_block(
+                    &mut ring_consumer,
+                    &mut pcm_buf[..block_len],
+                    active_primary,
+                );
+                if let Err(err) = engine.process_block(&pcm_buf[..block_len]) {
                     update_snapshot(
                         &audio_snapshot,
                         engine.signal_path(),
