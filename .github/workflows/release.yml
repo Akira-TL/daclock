@@ -69,11 +69,22 @@ jobs:
 
           cp -f target/release/daclock.exe dist/release/daclock.exe
           (cd dist/release && sha256sum * > SHA256SUMS.txt)
+          TAG="${GITHUB_REF_NAME}"
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          cat > RELEASE_NOTES.md <<EOF
+          ## 📥 下载 / Downloads
+
+          - **Windows (x64)**
+            - [DacLock-${VERSION}-windows-x64-setup.exe](${BASE}/DacLock-${VERSION}-windows-x64-setup.exe) **（推荐）**
+            - [DacLock-${VERSION}-windows-x64-setup-lite.exe](${BASE}/DacLock-${VERSION}-windows-x64-setup-lite.exe)
+            - [daclock.exe](${BASE}/daclock.exe)
+          EOF
           ls -lh dist/release
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          body_path: RELEASE_NOTES.md
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: dist/release/*
