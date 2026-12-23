@@ -45,6 +45,40 @@ SetCompressor zlib
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
+!macro KillProcessByName EXE_NAME
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  System::Call 'kernel32::CreateToolhelp32Snapshot(i 2, i 0) p.r0'
+  ${If} $0 != -1
+    System::Call '*(i 556, i 0, i 0, p 0, i 0, i 0, i 0, i 0, i 0, &w260 "") p.r1'
+    System::Call 'kernel32::Process32FirstW(p r0, p r1) i.r2'
+    ${While} $2 != 0
+      System::Call '*$1(i, i, i.r3, p, i, i, i, i, i, &w260 .r4)'
+      ${If} $4 == "${EXE_NAME}"
+        System::Call 'kernel32::OpenProcess(i 0x00100001, i 0, i r3) p.r5'
+        ${If} $5 != 0
+          System::Call 'kernel32::TerminateProcess(p r5, i 0)'
+          System::Call 'kernel32::WaitForSingleObject(p r5, i 2000)'
+          System::Call 'kernel32::CloseHandle(p r5)'
+        ${EndIf}
+      ${EndIf}
+      System::Call 'kernel32::Process32NextW(p r0, p r1) i.r2'
+    ${EndWhile}
+    System::Free $1
+    System::Call 'kernel32::CloseHandle(p r0)'
+  ${EndIf}
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+!macroend
+
 Section "DacLock 音频宿主主程序 / Core Host (Required)" SecCore
   SectionIn RO
   ClearErrors
@@ -53,9 +87,7 @@ Section "DacLock 音频宿主主程序 / Core Host (Required)" SecCore
     DetailPrint "检测到已安装版本 DacLock $0，正在升级至 ${APP_VERSION}..."
   ${EndIf}
 
-  IfSilent +3 0
-    nsExec::Exec /TIMEOUT=2000 '"$SYSDIR\taskkill.exe" /F /IM daclock.exe'
-    Sleep 200
+  !insertmacro KillProcessByName "daclock.exe"
 
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\daclock.exe"
@@ -109,12 +141,7 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
-  IfFileExists "$INSTDIR\daclock.exe" 0 +3
-    nsExec::Exec /TIMEOUT=1500 '"$INSTDIR\daclock.exe" --quit'
-    Sleep 300
-  IfSilent +3 0
-    nsExec::Exec /TIMEOUT=2000 '"$SYSDIR\taskkill.exe" /F /IM daclock.exe'
-    Sleep 200
+  !insertmacro KillProcessByName "daclock.exe"
 
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DacLock"
   Delete "$SMPROGRAMS\DacLock\DacLock.lnk"
