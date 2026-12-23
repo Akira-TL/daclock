@@ -13,3 +13,7 @@
 - 架构决策记录：[docs/adr/](./docs/adr/)
 - Windows 音频栈与动态采样率调研：[docs/research/windows-wasapi-dynamic-sample-rate.md](./docs/research/windows-wasapi-dynamic-sample-rate.md)
 - Git 身份门禁说明：[docs/git-identity-guard.md](./docs/git-identity-guard.md)
+
+## 许可证
+
+本项目基于 [MIT License](./LICENSE) 开源。
