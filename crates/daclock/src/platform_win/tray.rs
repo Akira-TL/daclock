@@ -6,7 +6,8 @@ use daclock_ipc::{GainConfig, OperatingMode, SignalPathState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, CreateFontW, DeleteObject, FONT_CHARSET, FONT_CLIP_PRECISION,
-    FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, HBRUSH, HFONT, HGDIOBJ,
+    FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ,
+    SetBkMode, TRANSPARENT, WHITE_BRUSH,
 };
 use windows::Win32::UI::Controls::{
     ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TBM_SETPOS, TBM_SETRANGE,
@@ -21,29 +22,32 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, HICON, HMENU, ICON_BIG, ICON_SMALL, KillTimer, MSG, PostQuitMessage,
     RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_HSCROLL, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_HSCROLL, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WNDCLASSW,
+    WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 use windows::core::PCWSTR;
 
 use crate::host_config::HostConfig;
 use crate::i18n::{ResolvedLang, UiLanguage, mode_label, strings};
 use crate::platform_win::panel_layout::{
-    ID_BTN_APPLY, ID_BTN_DOWNLOAD_VBCABLE, ID_BTN_HIDE_TO_BG, ID_BTN_REFRESH, ID_CHECK_DUCKING,
-    ID_CHECK_HIDE_TRAY, ID_CHECK_START_MINIMIZED, ID_COMBO_LANGUAGE, ID_COMBO_PHYSICAL,
-    ID_RADIO_AUTO, ID_RADIO_FOCUS, ID_RADIO_GAMING, PanelControls, create_panel_controls,
+    ID_BTN_APPLY, ID_BTN_CHECK_UPDATE, ID_BTN_DOWNLOAD_VBCABLE, ID_BTN_HIDE_TO_BG, ID_BTN_REFRESH,
+    ID_CHECK_DUCKING, ID_CHECK_HIDE_TRAY, ID_CHECK_START_MINIMIZED, ID_COMBO_LANGUAGE,
+    ID_COMBO_PHYSICAL, ID_RADIO_AUTO, ID_RADIO_FOCUS, ID_RADIO_GAMING, PanelControls,
+    create_panel_controls,
 };
 use crate::platform_win::wasapi::{
     EndpointInfo, ExclusiveFormatOption, enumerate_render_endpoints, probe_device_exclusive_formats,
 };
 use crate::platform_win::win32_ui::{
-    TrayMenuItem, fill_tip, is_checked, load_app_icon, open_vbcable_download, set_window_text,
-    show_info_dialog, show_tray_menu, to_wide_null,
+    TrayMenuItem, confirm_yes_no, fill_tip, is_checked, load_app_icon, open_url,
+    open_vbcable_download, set_window_text, show_info_dialog, show_tray_menu, to_wide_null,
 };
+use crate::updater::{APP_VERSION, UpdateCheckOutcome, check_latest_release};
 
 pub const PANEL_CLASS_NAME: &str = "DacLockControlPanelClass";
 pub const WM_SHOW_PANEL: u32 = WM_APP + 2;
+pub const WM_QUIT_HOST: u32 = WM_APP + 3;
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const TIMER_REFRESH_ID: usize = 1;
@@ -55,6 +59,7 @@ const CMD_MODE_AUTO: usize = 1001;
 const CMD_MODE_FOCUS: usize = 1002;
 const CMD_MODE_GAMING: usize = 1003;
 const CMD_TRAY_HIDE_ICON: usize = 1010;
+const CMD_TRAY_CHECK_UPDATE: usize = 1012;
 const CMD_TRAY_SWITCH_LANG: usize = 1011;
 const CMD_EXIT: usize = 1099;
 
@@ -207,7 +212,7 @@ fn populate_language_combo(state: &PanelState) {
 fn apply_language_texts(hwnd: HWND, state: &mut PanelState) {
     let s = strings(state.lang);
     let ui = &state.ui;
-    set_window_text(hwnd, s.window_title);
+    set_window_text(hwnd, &format!("{} (v{APP_VERSION})", s.window_title));
     set_window_text(ui.group_status, s.group_status);
     set_window_text(ui.group_devices, s.group_devices);
     set_window_text(ui.lbl_physical, s.label_physical_dac);
@@ -229,6 +234,7 @@ fn apply_language_texts(hwnd: HWND, state: &mut PanelState) {
     set_window_text(ui.hide_tray_check, s.check_hide_tray);
     set_window_text(ui.start_min_check, s.check_start_minimized);
     set_window_text(ui.lbl_language, s.label_language);
+    set_window_text(ui.btn_check_update, s.btn_check_update);
     set_window_text(ui.btn_hide_to_bg, s.btn_hide_to_bg);
     populate_language_combo(state);
     populate_device_combos(state);
@@ -492,7 +498,7 @@ unsafe fn open_tray_context_menu(hwnd: HWND, state: &PanelState) {
         OperatingMode::SilentBypassBitPerfect | OperatingMode::SoftLimitedMixing
     );
     let header = format!(
-        "DacLock · {} Hz / {}-bit · {}",
+        "DacLock v{APP_VERSION} · {} Hz / {}-bit · {}",
         rate_hz,
         bits,
         mode_label(state.lang, mode, virtual_ok)
@@ -528,6 +534,11 @@ unsafe fn open_tray_context_menu(hwnd: HWND, state: &PanelState) {
             checked: state.config.hide_tray_icon,
         },
         TrayMenuItem::Action {
+            id: CMD_TRAY_CHECK_UPDATE,
+            label: s.tray_check_update.to_string(),
+            checked: false,
+        },
+        TrayMenuItem::Action {
             id: CMD_TRAY_SWITCH_LANG,
             label: s.tray_switch_lang.to_string(),
             checked: false,
@@ -542,6 +553,29 @@ unsafe fn open_tray_context_menu(hwnd: HWND, state: &PanelState) {
     unsafe { show_tray_menu(hwnd, &items) };
 }
 
+fn run_update_check_dialog(hwnd: HWND, lang: ResolvedLang) {
+    let s = strings(lang);
+    match check_latest_release() {
+        Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+            let body = format!(
+                "{}\n\nv{APP_VERSION} -> v{}",
+                s.update_available_fmt, info.version
+            );
+            if confirm_yes_no(hwnd, s.update_dialog_title, &body) {
+                open_url(hwnd, &info.download_url);
+            }
+        }
+        Ok(UpdateCheckOutcome::UpToDate { current, .. }) => {
+            let body = format!("{} (v{current})", s.update_up_to_date);
+            show_info_dialog(hwnd, s.update_dialog_title, &body);
+        }
+        Err(err) => {
+            let body = format!("{}{err}", s.update_failed_prefix);
+            show_info_dialog(hwnd, s.update_dialog_title, &body);
+        }
+    }
+}
+
 fn handle_command(hwnd: HWND, state: &mut PanelState, cmd_id: usize) {
     match cmd_id {
         CMD_TRAY_SHOW => unsafe {
@@ -552,6 +586,7 @@ fn handle_command(hwnd: HWND, state: &mut PanelState, cmd_id: usize) {
         ID_BTN_REFRESH => populate_device_combos(state),
         ID_BTN_APPLY => apply_selected_devices(state),
         ID_BTN_DOWNLOAD_VBCABLE => open_vbcable_download(hwnd, state.lang),
+        ID_BTN_CHECK_UPDATE | CMD_TRAY_CHECK_UPDATE => run_update_check_dialog(hwnd, state.lang),
         ID_BTN_HIDE_TO_BG => unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         },
@@ -616,6 +651,14 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_QUIT_HOST => {
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                state.shutdown_requested.store(true, Ordering::Release);
+            }
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
         WM_TRAY_CALLBACK => {
             let event = lparam.0 as u32;
             if event == WM_RBUTTONUP {
@@ -671,6 +714,12 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => unsafe {
+            let hdc = HDC(wparam.0 as *mut _);
+            SetBkMode(hdc, TRANSPARENT);
+            let brush = GetStockObject(WHITE_BRUSH);
+            LRESULT(brush.0 as isize)
+        },
         WM_CLOSE => {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -705,7 +754,7 @@ pub fn run_control_panel(
     let lang = config.language.resolve();
     let s = strings(lang);
     let class_name = to_wide_null(PANEL_CLASS_NAME);
-    let window_title = to_wide_null(s.window_title);
+    let window_title = to_wide_null(&format!("{} (v{APP_VERSION})", s.window_title));
     let font_face = to_wide_null("Microsoft YaHei UI");
 
     unsafe {

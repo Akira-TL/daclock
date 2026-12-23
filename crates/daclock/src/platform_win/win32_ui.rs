@@ -7,10 +7,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BM_GETCHECK, CreatePopupMenu, CreateWindowExW, DestroyMenu, GetCursorPos, HICON,
-    HMENU, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW,
-    MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MessageBoxW, SW_SHOW, SendMessageW, SetForegroundWindow, SetWindowTextW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_VISIBLE,
+    HMENU, IDI_APPLICATION, IDYES, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadIconW, LoadImageW,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MF_CHECKED, MF_DISABLED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MessageBoxW, SW_SHOW, SendMessageW, SetForegroundWindow,
+    SetWindowTextW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_SETFONT, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -139,20 +140,37 @@ pub(crate) fn show_info_dialog(hwnd: HWND, title: &str, body: &str) {
     }
 }
 
-pub(crate) fn open_vbcable_download(hwnd: HWND, lang: ResolvedLang) {
-    let s = strings(lang);
+pub(crate) fn confirm_yes_no(hwnd: HWND, title: &str, body: &str) -> bool {
+    let wide_title = to_wide_null(title);
+    let wide_body = to_wide_null(body);
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(wide_body.as_ptr()),
+            PCWSTR(wide_title.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION,
+        ) == IDYES
+    }
+}
+
+pub(crate) fn open_url(hwnd: HWND, url: &str) {
     let verb = to_wide_null("open");
-    let url = to_wide_null(VBCABLE_URL);
+    let wide_url = to_wide_null(url);
     unsafe {
         ShellExecuteW(
             Some(hwnd),
             PCWSTR(verb.as_ptr()),
-            PCWSTR(url.as_ptr()),
+            PCWSTR(wide_url.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOW,
         );
     }
+}
+
+pub(crate) fn open_vbcable_download(hwnd: HWND, lang: ResolvedLang) {
+    let s = strings(lang);
+    open_url(hwnd, VBCABLE_URL);
     show_info_dialog(hwnd, s.vbcable_dialog_title, s.vbcable_dialog_body);
 }
 

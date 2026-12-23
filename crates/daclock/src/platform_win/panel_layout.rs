@@ -33,6 +33,7 @@ pub(crate) const ID_CHECK_HIDE_TRAY: usize = 2040;
 pub(crate) const ID_CHECK_START_MINIMIZED: usize = 2041;
 pub(crate) const ID_COMBO_LANGUAGE: usize = 2042;
 pub(crate) const ID_BTN_HIDE_TO_BG: usize = 2043;
+pub(crate) const ID_BTN_CHECK_UPDATE: usize = 2044;
 
 pub(crate) struct PanelControls {
     pub(crate) group_status: HWND,
@@ -68,6 +69,7 @@ pub(crate) struct PanelControls {
     pub(crate) start_min_check: HWND,
     pub(crate) lbl_language: HWND,
     pub(crate) language_combo: HWND,
+    pub(crate) btn_check_update: HWND,
     pub(crate) btn_hide_to_bg: HWND,
 }
 
@@ -382,8 +384,17 @@ pub(crate) fn create_panel_controls(
         "COMBOBOX",
         "",
         combo_style,
-        Rect(144, 606, 210, 160),
+        Rect(144, 606, 196, 160),
         ID_COMBO_LANGUAGE,
+        font,
+    );
+    let btn_check_update = create_control(
+        hwnd,
+        "BUTTON",
+        s.btn_check_update,
+        btn_style,
+        Rect(352, 606, 114, 26),
+        ID_BTN_CHECK_UPDATE,
         font,
     );
     let btn_hide_to_bg = create_control(
@@ -391,7 +402,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.btn_hide_to_bg,
         btn_style,
-        Rect(452, 606, 140, 26),
+        Rect(476, 606, 116, 26),
         ID_BTN_HIDE_TO_BG,
         font,
     );
@@ -430,6 +441,7 @@ pub(crate) fn create_panel_controls(
         start_min_check,
         lbl_language,
         language_combo,
+        btn_check_update,
         btn_hide_to_bg,
     }
 }
