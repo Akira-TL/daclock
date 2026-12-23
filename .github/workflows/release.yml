@@ -48,7 +48,8 @@ jobs:
           mkdir -p dist/installer-stage/drivers/vbcable
           cp -f target/release/daclock.exe dist/installer-stage/daclock.exe
           cp -f LICENSE dist/installer-stage/LICENSE
-          unzip -oq dist/vendor-cache/VBCABLE_Driver_Pack45.zip -d dist/installer-stage/drivers/vbcable
+          powershell.exe -NoProfile -Command \
+            "Expand-Archive -Force -Path 'dist/vendor-cache/VBCABLE_Driver_Pack45.zip' -DestinationPath 'dist/installer-stage/drivers/vbcable'"
 
           makensis \
             -DAPP_VERSION="${VERSION}" \
