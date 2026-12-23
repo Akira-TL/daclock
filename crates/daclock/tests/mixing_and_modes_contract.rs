@@ -61,20 +61,20 @@ fn ducking_smoothly_attenuates_and_recovers_after_system_goes_silent() {
         })
         .expect("gain config should apply");
 
-    let primary = vec![100_000_000i32; 64];
-    let active_system = vec![50_000_000i32; 64];
+    let primary = vec![100_000_000i32; 960];
+    let active_system = vec![50_000_000i32; 960];
 
-    for _ in 0..8 {
+    for _ in 0..10 {
         engine.backend_mut().push_loopback_samples(&active_system);
         let _ = engine.process_block(&primary).expect("mix should succeed");
     }
     let ducked_env = engine.ducking_envelope();
-    assert!(ducked_env < 0.4);
+    assert!(ducked_env < 0.35);
 
     let mut saw_gradual_recovery = false;
     let mut final_mode = OperatingMode::SoftLimitedMixing;
-    for _ in 0..40 {
-        engine.backend_mut().push_loopback_samples(&[0; 64]);
+    for _ in 0..220 {
+        engine.backend_mut().push_loopback_samples(&[0; 960]);
         let st = engine
             .process_block(&primary)
             .expect("silent recovery block should succeed");
@@ -88,6 +88,58 @@ fn ducking_smoothly_attenuates_and_recovers_after_system_goes_silent() {
     assert!(saw_gradual_recovery);
     assert_eq!(engine.ducking_envelope(), 1.0);
     assert_eq!(final_mode, OperatingMode::SilentBypassBitPerfect);
+}
+
+#[test]
+fn primary_gain_applies_even_when_system_is_silent() {
+    let backend = MemoryAudioBackend::new(vec![48_000]);
+    let mut engine =
+        DacLockEngine::new(backend, EngineConfig::default()).expect("engine should initialize");
+    engine
+        .configure_stream(stereo(48_000, BitDepth::Pcm24), 1)
+        .expect("48 kHz should open");
+    engine
+        .set_gain_and_ducking(GainConfig {
+            primary_gain_db: -6.0,
+            system_gain_db: 0.0,
+            ducking_enabled: false,
+            ducking_attenuation_db: -12.0,
+        })
+        .expect("gain config should apply");
+
+    let primary = vec![1_000_000_000i32; 64];
+    engine.backend_mut().clear_rendered_samples();
+    let _ = engine
+        .process_block(&primary)
+        .expect("primary gain block should succeed");
+    let rendered = engine.backend().rendered_samples();
+    assert_eq!(rendered.len(), primary.len());
+    assert!(rendered[0] > 480_000_000 && rendered[0] < 520_000_000);
+}
+
+#[test]
+fn system_gain_applies_even_when_no_primary_client_connected() {
+    let backend = MemoryAudioBackend::new(vec![48_000]);
+    let mut engine =
+        DacLockEngine::new(backend, EngineConfig::default()).expect("engine should initialize");
+    engine
+        .set_gain_and_ducking(GainConfig {
+            primary_gain_db: 0.0,
+            system_gain_db: -12.0,
+            ducking_enabled: false,
+            ducking_attenuation_db: -12.0,
+        })
+        .expect("gain config should apply");
+
+    let system_audio = vec![1_000_000_000i32; 64];
+    engine.backend_mut().push_loopback_samples(&system_audio);
+    engine.backend_mut().clear_rendered_samples();
+    let _ = engine
+        .process_block(&[0; 64])
+        .expect("standby system gain block should succeed");
+    let rendered = engine.backend().rendered_samples();
+    assert_eq!(rendered.len(), system_audio.len());
+    assert!(rendered[0] > 230_000_000 && rendered[0] < 270_000_000);
 }
 
 #[test]

@@ -6,9 +6,10 @@ use thiserror::Error;
 
 const SOFT_LIMIT_KNEE: f64 = 0.85;
 const FULL_SCALE_I32: f64 = 2_147_483_647.0;
-const DUCKING_ATTACK_STEP: f64 = 0.25;
-const DUCKING_RELEASE_STEP: f64 = 0.15;
+const DUCKING_ATTACK_MS: f64 = 25.0;
+const DUCKING_RELEASE_MS: f64 = 350.0;
 const DUCKING_RECOVERED_EPSILON: f64 = 0.995;
+const UNITY_GAIN_DB_EPSILON: f32 = 0.01;
 const RESAMPLER_CHUNK_FRAMES: usize = 256;
 const INPUT_RING_MULTIPLIER: usize = 8;
 const OUTPUT_RING_MULTIPLIER: usize = 8;
@@ -308,11 +309,40 @@ impl SoftLimiterMixer {
         self.ducking_envelope >= DUCKING_RECOVERED_EPSILON
     }
 
+    pub fn is_primary_unity(&self) -> bool {
+        self.gain.primary_gain_db.abs() < UNITY_GAIN_DB_EPSILON
+    }
+
+    pub fn is_system_unity(&self) -> bool {
+        self.gain.system_gain_db.abs() < UNITY_GAIN_DB_EPSILON
+    }
+
+    pub fn apply_primary_gain_only(&self, primary: &[i32], output: &mut [i32]) {
+        let primary_lin = db_to_linear(self.gain.primary_gain_db);
+        for (dst, &p) in output.iter_mut().zip(primary.iter()) {
+            *dst = unit_f64_to_i32(soft_limit(scale_to_unit_f64(p) * primary_lin));
+        }
+    }
+
+    pub fn apply_system_gain_only(&self, system_resampled: &[i32], output: &mut [i32]) {
+        if self.is_system_unity() {
+            let count = output.len().min(system_resampled.len());
+            output[..count].copy_from_slice(&system_resampled[..count]);
+            return;
+        }
+        let system_lin = db_to_linear(self.gain.system_gain_db);
+        for (dst, &s) in output.iter_mut().zip(system_resampled.iter()) {
+            *dst = unit_f64_to_i32(soft_limit(scale_to_unit_f64(s) * system_lin));
+        }
+    }
+
     pub fn mix_block(
         &mut self,
         primary: &[i32],
         system_resampled: &[i32],
         system_active: bool,
+        sample_rate_hz: u32,
+        channels: usize,
         output: &mut [i32],
     ) {
         let primary_lin = db_to_linear(self.gain.primary_gain_db);
@@ -322,25 +352,28 @@ impl SoftLimiterMixer {
         } else {
             1.0
         };
-        let step = if target_duck < self.ducking_envelope {
-            DUCKING_ATTACK_STEP
+        let rate = f64::from(sample_rate_hz.max(8_000));
+        let tau_ms = if target_duck < self.ducking_envelope {
+            DUCKING_ATTACK_MS
         } else {
-            DUCKING_RELEASE_STEP
+            DUCKING_RELEASE_MS
         };
-        self.ducking_envelope += (target_duck - self.ducking_envelope) * step;
+        let alpha = 1.0 - (-1.0 / (rate * (tau_ms / 1000.0))).exp();
+        let ch = channels.max(1);
+        let frames = output.len().min(primary.len()).min(system_resampled.len()) / ch;
+        for frame in 0..frames {
+            self.ducking_envelope += (target_duck - self.ducking_envelope) * alpha;
+            let effective_primary_gain = primary_lin * self.ducking_envelope;
+            let base = frame * ch;
+            for c in 0..ch {
+                let idx = base + c;
+                let mixed = scale_to_unit_f64(primary[idx]) * effective_primary_gain
+                    + scale_to_unit_f64(system_resampled[idx]) * system_lin;
+                output[idx] = unit_f64_to_i32(soft_limit(mixed));
+            }
+        }
         if !system_active && self.ducking_envelope >= DUCKING_RECOVERED_EPSILON {
             self.ducking_envelope = 1.0;
-        }
-
-        let effective_primary_gain = primary_lin * self.ducking_envelope;
-        for ((dst, &p), &s) in output
-            .iter_mut()
-            .zip(primary.iter())
-            .zip(system_resampled.iter())
-        {
-            let mixed =
-                scale_to_unit_f64(p) * effective_primary_gain + scale_to_unit_f64(s) * system_lin;
-            *dst = unit_f64_to_i32(soft_limit(mixed));
         }
     }
 }

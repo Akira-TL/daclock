@@ -465,11 +465,18 @@ impl<B: AudioBackend> DacLockEngine<B> {
         if self.mode_override == ModeOverride::FocusExclusive {
             self.operating_mode = OperatingMode::FocusExclusive;
             if active_primary {
-                if uses_primary_conversion {
-                    self.backend
-                        .write_exclusive_samples(&self.scratch.primary_hw[..hw_len])?;
+                let primary_slice = if uses_primary_conversion {
+                    &self.scratch.primary_hw[..hw_len]
                 } else {
-                    self.backend.write_exclusive_samples(chunk)?;
+                    chunk
+                };
+                if self.mixer.is_primary_unity() {
+                    self.backend.write_exclusive_samples(primary_slice)?;
+                } else {
+                    self.mixer
+                        .apply_primary_gain_only(primary_slice, &mut self.scratch.mixed[..hw_len]);
+                    self.backend
+                        .write_exclusive_samples(&self.scratch.mixed[..hw_len])?;
                 }
             } else {
                 self.scratch.mixed[..hw_len].fill(0);
@@ -483,28 +490,43 @@ impl<B: AudioBackend> DacLockEngine<B> {
 
         if !active_primary {
             self.operating_mode = OperatingMode::SoftLimitedMixing;
+            self.mixer.apply_system_gain_only(
+                &self.scratch.resampled[..hw_len],
+                &mut self.scratch.mixed[..hw_len],
+            );
             self.backend
-                .write_exclusive_samples(&self.scratch.resampled[..hw_len])?;
+                .write_exclusive_samples(&self.scratch.mixed[..hw_len])?;
             return Ok(());
         }
 
         if self.system_is_silent && self.mixer.is_ducking_recovered() {
             self.operating_mode = OperatingMode::SilentBypassBitPerfect;
-            if uses_primary_conversion {
-                self.backend
-                    .write_exclusive_samples(&self.scratch.primary_hw[..hw_len])?;
+            let primary_slice = if uses_primary_conversion {
+                &self.scratch.primary_hw[..hw_len]
             } else {
-                self.backend.write_exclusive_samples(chunk)?;
+                chunk
+            };
+            if self.mixer.is_primary_unity() {
+                self.backend.write_exclusive_samples(primary_slice)?;
+            } else {
+                self.mixer
+                    .apply_primary_gain_only(primary_slice, &mut self.scratch.mixed[..hw_len]);
+                self.backend
+                    .write_exclusive_samples(&self.scratch.mixed[..hw_len])?;
             }
             return Ok(());
         }
 
         self.operating_mode = OperatingMode::SoftLimitedMixing;
+        let hw_rate = self.hardware_sample_rate_hz;
+        let hw_ch = usize::from(self.hardware_channels);
         if uses_primary_conversion {
             self.mixer.mix_block(
                 &self.scratch.primary_hw[..hw_len],
                 &self.scratch.resampled[..hw_len],
                 !self.system_is_silent,
+                hw_rate,
+                hw_ch,
                 &mut self.scratch.mixed[..hw_len],
             );
         } else {
@@ -512,6 +534,8 @@ impl<B: AudioBackend> DacLockEngine<B> {
                 chunk,
                 &self.scratch.resampled[..hw_len],
                 !self.system_is_silent,
+                hw_rate,
+                hw_ch,
                 &mut self.scratch.mixed[..hw_len],
             );
         }
