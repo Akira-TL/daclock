@@ -72,12 +72,13 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
           cat > RELEASE_NOTES.md <<EOF
-          ## 📥 下载 / Downloads
+          ## ${TAG}
 
-          - **Windows (x64)**
-            - [DacLock-${VERSION}-windows-x64-setup.exe](${BASE}/DacLock-${VERSION}-windows-x64-setup.exe) **（推荐）**
-            - [DacLock-${VERSION}-windows-x64-setup-lite.exe](${BASE}/DacLock-${VERSION}-windows-x64-setup-lite.exe)
-            - [daclock.exe](${BASE}/daclock.exe)
+          ## 下载地址
+
+          ### Windows (Win10 / Win11)
+          #### 安装版(推荐)
+          - [64位(常用)](${BASE}/DacLock-${VERSION}-windows-x64-setup.exe) | [无驱动瘦身版](${BASE}/DacLock-${VERSION}-windows-x64-setup-lite.exe) | [单文件版](${BASE}/daclock.exe)
           EOF
           ls -lh dist/release
 
