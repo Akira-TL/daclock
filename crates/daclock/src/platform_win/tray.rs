@@ -31,10 +31,10 @@ use windows::core::PCWSTR;
 use crate::host_config::HostConfig;
 use crate::i18n::{ResolvedLang, UiLanguage, mode_label, strings};
 use crate::platform_win::panel_layout::{
-    ID_BTN_APPLY, ID_BTN_CHECK_UPDATE, ID_BTN_DOWNLOAD_VBCABLE, ID_BTN_HIDE_TO_BG, ID_BTN_REFRESH,
-    ID_CHECK_DUCKING, ID_CHECK_HIDE_TRAY, ID_CHECK_START_MINIMIZED, ID_COMBO_LANGUAGE,
-    ID_COMBO_PHYSICAL, ID_RADIO_AUTO, ID_RADIO_FOCUS, ID_RADIO_GAMING, PanelControls,
-    create_panel_controls,
+    ID_BTN_APPLY, ID_BTN_CHECK_UPDATE, ID_BTN_DOWNLOAD_VBCABLE, ID_BTN_HIDE_TO_BG, ID_BTN_QUIT_APP,
+    ID_BTN_REFRESH, ID_CHECK_DUCKING, ID_CHECK_HIDE_TRAY, ID_CHECK_START_MINIMIZED,
+    ID_COMBO_LANGUAGE, ID_COMBO_PHYSICAL, ID_RADIO_AUTO, ID_RADIO_FOCUS, ID_RADIO_GAMING,
+    PanelControls, create_panel_controls,
 };
 use crate::platform_win::wasapi::{
     EndpointInfo, ExclusiveFormatOption, enumerate_render_endpoints, probe_device_exclusive_formats,
@@ -236,6 +236,7 @@ fn apply_language_texts(hwnd: HWND, state: &mut PanelState) {
     set_window_text(ui.lbl_language, s.label_language);
     set_window_text(ui.btn_check_update, s.btn_check_update);
     set_window_text(ui.btn_hide_to_bg, s.btn_hide_to_bg);
+    set_window_text(ui.btn_quit_app, s.btn_quit_app);
     populate_language_combo(state);
     populate_device_combos(state);
     sync_tray_icon(hwnd, state, !state.config.hide_tray_icon);
@@ -627,7 +628,7 @@ fn handle_command(hwnd: HWND, state: &mut PanelState, cmd_id: usize) {
             };
             switch_language(hwnd, state, next);
         }
-        CMD_EXIT => {
+        CMD_EXIT | ID_BTN_QUIT_APP => {
             state.shutdown_requested.store(true, Ordering::Release);
             unsafe { PostQuitMessage(0) };
         }

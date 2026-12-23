@@ -34,6 +34,7 @@ pub(crate) const ID_CHECK_START_MINIMIZED: usize = 2041;
 pub(crate) const ID_COMBO_LANGUAGE: usize = 2042;
 pub(crate) const ID_BTN_HIDE_TO_BG: usize = 2043;
 pub(crate) const ID_BTN_CHECK_UPDATE: usize = 2044;
+pub(crate) const ID_BTN_QUIT_APP: usize = 2045;
 
 pub(crate) struct PanelControls {
     pub(crate) group_status: HWND,
@@ -71,6 +72,7 @@ pub(crate) struct PanelControls {
     pub(crate) language_combo: HWND,
     pub(crate) btn_check_update: HWND,
     pub(crate) btn_hide_to_bg: HWND,
+    pub(crate) btn_quit_app: HWND,
 }
 
 pub(crate) fn create_panel_controls(
@@ -384,7 +386,7 @@ pub(crate) fn create_panel_controls(
         "COMBOBOX",
         "",
         combo_style,
-        Rect(144, 606, 196, 160),
+        Rect(144, 606, 166, 160),
         ID_COMBO_LANGUAGE,
         font,
     );
@@ -393,7 +395,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.btn_check_update,
         btn_style,
-        Rect(352, 606, 114, 26),
+        Rect(320, 606, 84, 26),
         ID_BTN_CHECK_UPDATE,
         font,
     );
@@ -402,8 +404,17 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.btn_hide_to_bg,
         btn_style,
-        Rect(476, 606, 116, 26),
+        Rect(412, 606, 84, 26),
         ID_BTN_HIDE_TO_BG,
+        font,
+    );
+    let btn_quit_app = create_control(
+        hwnd,
+        "BUTTON",
+        s.btn_quit_app,
+        btn_style,
+        Rect(504, 606, 88, 26),
+        ID_BTN_QUIT_APP,
         font,
     );
 
@@ -443,5 +454,6 @@ pub(crate) fn create_panel_controls(
         language_combo,
         btn_check_update,
         btn_hide_to_bg,
+        btn_quit_app,
     }
 }
