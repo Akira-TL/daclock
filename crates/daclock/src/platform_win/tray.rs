@@ -743,6 +743,7 @@ pub fn run_control_panel(
     cmd_tx: mpsc::Sender<UiCommand>,
     snapshot: Arc<Mutex<UiSnapshot>>,
     shutdown_requested: Arc<AtomicBool>,
+    show_panel_on_start: bool,
 ) -> windows::core::Result<()> {
     let icc = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -887,7 +888,7 @@ pub fn run_control_panel(
             .lock()
             .map(|snap| snap.signal_path.operating_mode)
             .unwrap_or(OperatingMode::SilentBypassBitPerfect);
-        let start_hidden = config.start_minimized || config.hide_tray_icon;
+        let start_hidden = !show_panel_on_start;
         let show_tray_initially = !config.hide_tray_icon;
 
         let mut panel_state = Box::new(PanelState {
@@ -916,6 +917,7 @@ pub fn run_control_panel(
 
         if !start_hidden {
             let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
         }
         let _ = SetTimer(Some(hwnd), TIMER_REFRESH_ID, TIMER_REFRESH_MS, None);
 

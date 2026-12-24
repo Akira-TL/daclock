@@ -55,12 +55,10 @@ fn main() {
         return;
     }
 
-    let mut config = daclock::HostConfig::load_or_default();
-    if background_flag {
-        config.start_minimized = true;
-    }
+    let config = daclock::HostConfig::load_or_default();
+    let show_panel_on_start = !background_flag;
     let lang = config.language.resolve();
-    if let Err(err) = daclock::platform_win::runtime::run_host(config) {
+    if let Err(err) = daclock::platform_win::runtime::run_host(config, show_panel_on_start) {
         let s = strings(lang);
         let title: Vec<u16> = OsStr::new(s.err_startup_failed)
             .encode_wide()

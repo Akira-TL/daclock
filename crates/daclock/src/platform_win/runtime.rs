@@ -1,7 +1,9 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use daclock_ipc::{
     BitDepth, ControlRequest, ControlResponse, DEFAULT_CONTROL_PIPE_NAME,
@@ -200,7 +202,34 @@ fn update_snapshot(
     }
 }
 
-pub fn run_host(mut config: HostConfig) -> Result<(), String> {
+fn append_host_log(message: &str) {
+    let Some(cfg_path) = HostConfig::default_config_path() else {
+        return;
+    };
+    let Some(dir) = cfg_path.parent() else {
+        return;
+    };
+    let _ = fs::create_dir_all(dir);
+    let log_path = dir.join("daclock.log");
+    if let Ok(meta) = fs::metadata(&log_path)
+        && meta.len() > 2 * 1024 * 1024
+    {
+        let _ = fs::write(&log_path, "");
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(file, "[{secs}] {message}");
+    }
+}
+
+pub fn run_host(mut config: HostConfig, show_panel_on_start: bool) -> Result<(), String> {
+    append_host_log(&format!(
+        "host starting (show_panel_on_start={show_panel_on_start}, hide_tray={}, start_min={})",
+        config.hide_tray_icon, config.start_minimized
+    ));
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
     }
@@ -264,6 +293,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                 thread::sleep(Duration::from_millis(50));
                 continue;
             };
+            append_host_log("ipc client connected");
             loop {
                 match conn.recv_request() {
                     Ok(request) => {
@@ -275,15 +305,18 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                             })
                             .is_err()
                         {
+                            append_host_log("ipc control channel closed by audio thread");
                             break;
                         }
                         if let Ok(response) = reply_rx.recv()
                             && conn.send_response(&response).is_err()
                         {
+                            append_host_log("ipc send_response failed");
                             break;
                         }
                     }
                     Err(TransportError::Disconnected) | Err(_) => {
+                        append_host_log("ipc client disconnected");
                         let _ = pipe_tx.send(EngineCommand::ClientDisconnected);
                         break;
                     }
@@ -439,6 +472,7 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
                     active_primary,
                 );
                 if let Err(err) = engine.process_block(&pcm_buf[..block_len]) {
+                    append_host_log(&format!("render error: {err}"));
                     let s = strings(active_lang);
                     update_snapshot(
                         &audio_snapshot,
@@ -477,11 +511,21 @@ pub fn run_host(mut config: HostConfig) -> Result<(), String> {
         }
     });
 
-    let ui_result = run_control_panel(config, ui_tx, snapshot, Arc::clone(&shutdown_requested));
+    let ui_result = run_control_panel(
+        config,
+        ui_tx,
+        snapshot,
+        Arc::clone(&shutdown_requested),
+        show_panel_on_start,
+    );
+    append_host_log("control panel loop exited, shutting down");
     shutdown_requested.store(true, Ordering::Release);
     let audio_result = audio_thread
         .join()
         .map_err(|_| "audio host thread panicked".to_string())?;
+    if let Err(ref err) = audio_result {
+        append_host_log(&format!("audio thread exited with error: {err}"));
+    }
 
     drop(ring_host);
     ui_result.map_err(|err| err.to_string())?;
