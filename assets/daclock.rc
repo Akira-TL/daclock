@@ -2,8 +2,8 @@
 1 24 "daclock.manifest"
 
 1 VERSIONINFO
-FILEVERSION     0,2,0,0
-PRODUCTVERSION  0,2,0,0
+FILEVERSION     0,2,1,0
+PRODUCTVERSION  0,2,1,0
 FILEOS          0x40004
 FILETYPE        0x1
 BEGIN
@@ -13,11 +13,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "DacLock"
       VALUE "FileDescription",  "DacLock Windows Dynamic Sample-Rate Audio Host"
-      VALUE "FileVersion",      "0.2.0"
+      VALUE "FileVersion",      "0.2.1"
       VALUE "InternalName",     "daclock"
       VALUE "OriginalFilename", "daclock.exe"
       VALUE "ProductName",      "DacLock"
-      VALUE "ProductVersion",   "0.2.0"
+      VALUE "ProductVersion",   "0.2.1"
     END
   END
   BLOCK "VarFileInfo"
