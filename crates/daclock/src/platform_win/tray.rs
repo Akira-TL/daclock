@@ -17,7 +17,8 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CreateWindowExW,
+    BM_SETCHECK, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
+    ChangeWindowMessageFilterEx, CreateWindowExW, MSGFLT_ALLOW,
     DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetSystemMetrics,
     GetWindowLongPtrW, HICON, HMENU, ICON_BIG, ICON_SMALL, KillTimer, MSG, PostQuitMessage,
     RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
@@ -790,6 +791,9 @@ pub fn run_control_panel(
             None,
             None,
         )?;
+
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_SHOW_PANEL, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_QUIT_HOST, MSGFLT_ALLOW, None);
 
         SendMessageW(
             hwnd,

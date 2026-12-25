@@ -1,11 +1,16 @@
 use std::ffi::OsStr;
+use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 
 use thiserror::Error;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
 };
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING,
     PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
@@ -55,6 +60,49 @@ fn is_disconnect_error(err: &WinError) -> bool {
     code == ERROR_BROKEN_PIPE.to_hresult()
         || code == ERROR_PIPE_NOT_CONNECTED.to_hresult()
         || code == ERROR_NO_DATA.to_hresult()
+}
+
+struct LocalUserSecurityAttributes {
+    sd: PSECURITY_DESCRIPTOR,
+    attrs: SECURITY_ATTRIBUTES,
+}
+
+impl LocalUserSecurityAttributes {
+    fn create() -> Option<Self> {
+        let sddl = to_wide_null("D:(A;;GA;;;AU)(A;;GA;;;BA)(A;;GA;;;SY)");
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+        };
+        if ok.is_err() || sd.0.is_null() {
+            return None;
+        }
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        Some(Self { sd, attrs })
+    }
+
+    fn as_ptr(&self) -> *const SECURITY_ATTRIBUTES {
+        &self.attrs as *const SECURITY_ATTRIBUTES
+    }
+}
+
+impl Drop for LocalUserSecurityAttributes {
+    fn drop(&mut self) {
+        if !self.sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.sd.0)));
+            }
+        }
+    }
 }
 
 struct OwnedHandle(HANDLE);
@@ -107,10 +155,13 @@ impl WindowsSharedRingHost {
         let low = size_u64 as u32;
         let wide_name = to_wide_null(mapping_name);
 
+        let sec = LocalUserSecurityAttributes::create();
+        let sec_ptr = sec.as_ref().map(|s| s.as_ptr());
+
         let handle = unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
-                None,
+                sec_ptr,
                 PAGE_READWRITE,
                 high,
                 low,
@@ -308,6 +359,8 @@ impl WindowsControlPipeServer {
 
     pub fn accept(&self) -> Result<WindowsControlConnection, TransportError> {
         let wide_name = to_wide_null(&self.pipe_name);
+        let sec = LocalUserSecurityAttributes::create();
+        let sec_ptr = sec.as_ref().map(|s| s.as_ptr());
         let handle = unsafe {
             CreateNamedPipeW(
                 PCWSTR(wide_name.as_ptr()),
@@ -317,7 +370,7 @@ impl WindowsControlPipeServer {
                 PIPE_BUFFER_BYTES,
                 PIPE_BUFFER_BYTES,
                 0,
-                None,
+                sec_ptr,
             )
         };
         if handle == INVALID_HANDLE_VALUE {
