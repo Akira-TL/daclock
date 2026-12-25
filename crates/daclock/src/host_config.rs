@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::EngineConfig;
 use crate::i18n::UiLanguage;
-use crate::loudness::LoudnessEqMode;
+use crate::loudness::LoudnessEqConfig;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,7 +25,7 @@ pub struct HostConfig {
     pub system_gain_db: f32,
     pub ducking_enabled: bool,
     pub ducking_attenuation_db: f32,
-    pub system_loudness_eq: LoudnessEqMode,
+    pub system_loudness_eq: LoudnessEqConfig,
     pub hide_tray_icon: bool,
     pub start_minimized: bool,
     pub language: UiLanguage,
@@ -48,7 +48,7 @@ impl Default for HostConfig {
             system_gain_db: 0.0,
             ducking_enabled: false,
             ducking_attenuation_db: -12.0,
-            system_loudness_eq: LoudnessEqMode::Off,
+            system_loudness_eq: LoudnessEqConfig::default(),
             hide_tray_icon: false,
             start_minimized: false,
             language: UiLanguage::Auto,

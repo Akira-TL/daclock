@@ -3,20 +3,20 @@ use thiserror::Error;
 
 use crate::backend::{AudioBackend, BackendError};
 use crate::dsp::{LoopbackResampler, ResamplerError, SoftLimiterMixer};
-use crate::loudness::{LoudnessEqMode, SystemLoudnessEqualizer};
+use crate::loudness::{LoudnessEqConfig, SystemLoudnessEqualizer};
 
 const DEFAULT_SCRATCH_SAMPLES: usize = 4096;
 const CONVERTED_INPUT_CHUNK_SAMPLES: usize = 512;
 const DEFAULT_CHANNELS: u16 = 2;
 const SYSTEM_LOOPBACK_RATE_HZ: u32 = 48_000;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EngineConfig {
     pub default_hardware_rate_hz: u32,
     pub silence_threshold: i32,
     pub silence_hysteresis_blocks: u32,
     pub auto_route_default_device: bool,
-    pub system_loudness_eq: LoudnessEqMode,
+    pub system_loudness_eq: LoudnessEqConfig,
 }
 
 impl Default for EngineConfig {
@@ -26,7 +26,7 @@ impl Default for EngineConfig {
             silence_threshold: 16,
             silence_hysteresis_blocks: 3,
             auto_route_default_device: true,
-            system_loudness_eq: LoudnessEqMode::Off,
+            system_loudness_eq: LoudnessEqConfig::default(),
         }
     }
 }
@@ -199,13 +199,14 @@ impl<B: AudioBackend> DacLockEngine<B> {
         Ok(self.signal_path())
     }
 
-    pub fn set_system_loudness_eq(&mut self, mode: LoudnessEqMode) {
-        self.config.system_loudness_eq = mode;
-        self.system_loudness_eq.set_mode(mode);
+    pub fn set_system_loudness_eq(&mut self, config: LoudnessEqConfig) {
+        let sanitized = config.sanitized();
+        self.config.system_loudness_eq = sanitized;
+        self.system_loudness_eq.set_config(sanitized);
     }
 
-    pub fn system_loudness_eq(&self) -> LoudnessEqMode {
-        self.system_loudness_eq.mode()
+    pub fn system_loudness_eq(&self) -> LoudnessEqConfig {
+        self.system_loudness_eq.config()
     }
 
     pub fn ducking_envelope(&self) -> f64 {

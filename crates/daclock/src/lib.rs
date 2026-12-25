@@ -15,5 +15,5 @@ pub use engine::{DacLockEngine, EngineConfig, EngineError, NegotiatedRate};
 pub use host_config::HostConfig;
 pub use host_service::handle_control_request;
 pub use i18n::{ResolvedLang, UiLanguage};
-pub use loudness::{LoudnessEqMode, SystemLoudnessEqualizer};
+pub use loudness::{LoudnessEqConfig, LoudnessPreset, SystemLoudnessEqualizer};
 pub use updater::APP_VERSION;

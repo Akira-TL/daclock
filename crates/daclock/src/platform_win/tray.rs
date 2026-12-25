@@ -31,7 +31,7 @@ use windows::core::PCWSTR;
 
 use crate::host_config::HostConfig;
 use crate::i18n::{ResolvedLang, UiLanguage, mode_label, strings};
-use crate::loudness::LoudnessEqMode;
+use crate::loudness::{LoudnessEqConfig, LoudnessPreset};
 use crate::platform_win::panel_layout::{
     ID_BTN_APPLY, ID_BTN_CHECK_UPDATE, ID_BTN_DOWNLOAD_VBCABLE, ID_BTN_HIDE_TO_BG, ID_BTN_QUIT_APP,
     ID_BTN_REFRESH, ID_CHECK_DUCKING, ID_CHECK_HIDE_TRAY, ID_CHECK_START_MINIMIZED,
@@ -66,7 +66,7 @@ const CMD_TRAY_SWITCH_LANG: usize = 1011;
 const CMD_EXIT: usize = 1099;
 
 const WINDOW_W: i32 = 640;
-const WINDOW_H: i32 = 716;
+const WINDOW_H: i32 = 772;
 const BST_CHECKED_VAL: usize = 1;
 const CBN_SELCHANGE_CODE: usize = 1;
 const TBM_GETPOS: u32 = 0x0400;
@@ -81,7 +81,7 @@ pub enum UiCommand {
     },
     SetMode(OperatingMode),
     SetGain(GainConfig),
-    SetSystemLoudnessEq(LoudnessEqMode),
+    SetSystemLoudnessEq(LoudnessEqConfig),
     SetLanguage(ResolvedLang),
 }
 
@@ -212,6 +212,91 @@ fn populate_language_combo(state: &PanelState) {
     }
 }
 
+fn sync_loudness_sliders(ui: &PanelControls, cfg: LoudnessEqConfig) {
+    let target_pos = (cfg.target_lufs.round() as i32 + 28).clamp(0, 20);
+    let boost_pos = (cfg.max_boost_db.round() as i32).clamp(0, 24);
+    let comp_pos = ((cfg.compression_ratio * 10.0).round() as i32 - 10).clamp(0, 50);
+    let rel_pos = (((cfg.release_ms - 50.0) / 10.0).round() as i32).clamp(0, 75);
+    unsafe {
+        SendMessageW(
+            ui.loud_target_slider,
+            TBM_SETPOS,
+            Some(WPARAM(1)),
+            Some(LPARAM(target_pos as isize)),
+        );
+        SendMessageW(
+            ui.loud_boost_slider,
+            TBM_SETPOS,
+            Some(WPARAM(1)),
+            Some(LPARAM(boost_pos as isize)),
+        );
+        SendMessageW(
+            ui.loud_comp_slider,
+            TBM_SETPOS,
+            Some(WPARAM(1)),
+            Some(LPARAM(comp_pos as isize)),
+        );
+        SendMessageW(
+            ui.loud_release_slider,
+            TBM_SETPOS,
+            Some(WPARAM(1)),
+            Some(LPARAM(rel_pos as isize)),
+        );
+    }
+    set_window_text(ui.loud_target_val, &format!("{:.0} LUFS", cfg.target_lufs));
+    set_window_text(ui.loud_boost_val, &format!("+{:.0} dB", cfg.max_boost_db));
+    set_window_text(ui.loud_comp_val, &format!("{:.1}:1", cfg.compression_ratio));
+    set_window_text(ui.loud_release_val, &format!("{:.0} ms", cfg.release_ms));
+}
+
+fn send_loudness_slider_update(state: &mut PanelState) {
+    let target_pos =
+        unsafe { SendMessageW(state.ui.loud_target_slider, TBM_GETPOS, None, None).0 as i32 };
+    let boost_pos =
+        unsafe { SendMessageW(state.ui.loud_boost_slider, TBM_GETPOS, None, None).0 as i32 };
+    let comp_pos =
+        unsafe { SendMessageW(state.ui.loud_comp_slider, TBM_GETPOS, None, None).0 as i32 };
+    let rel_pos =
+        unsafe { SendMessageW(state.ui.loud_release_slider, TBM_GETPOS, None, None).0 as i32 };
+    let next = LoudnessEqConfig {
+        enabled: true,
+        preset: LoudnessPreset::Custom,
+        target_lufs: (target_pos - 28) as f32,
+        max_boost_db: boost_pos as f32,
+        compression_ratio: (comp_pos + 10) as f32 / 10.0,
+        release_ms: 50.0 + (rel_pos as f32) * 10.0,
+        ceiling_dbfs: state.config.system_loudness_eq.ceiling_dbfs,
+    }
+    .sanitized();
+    state.config.system_loudness_eq = next;
+    set_window_text(
+        state.ui.loud_target_val,
+        &format!("{:.0} LUFS", next.target_lufs),
+    );
+    set_window_text(
+        state.ui.loud_boost_val,
+        &format!("+{:.0} dB", next.max_boost_db),
+    );
+    set_window_text(
+        state.ui.loud_comp_val,
+        &format!("{:.1}:1", next.compression_ratio),
+    );
+    set_window_text(
+        state.ui.loud_release_val,
+        &format!("{:.0} ms", next.release_ms),
+    );
+    unsafe {
+        SendMessageW(
+            state.ui.loudness_combo,
+            CB_SETCURSEL,
+            Some(WPARAM(LoudnessPreset::Custom.to_index())),
+            None,
+        );
+    }
+    let _ = state.config.save_default();
+    let _ = state.cmd_tx.send(UiCommand::SetSystemLoudnessEq(next));
+}
+
 fn populate_loudness_combo(state: &PanelState) {
     let s = strings(state.lang);
     unsafe {
@@ -219,9 +304,10 @@ fn populate_loudness_combo(state: &PanelState) {
     }
     for label in [
         s.loudness_off,
-        s.loudness_standard,
+        s.loudness_media,
         s.loudness_gaming,
         s.loudness_night,
+        s.loudness_custom,
     ] {
         let wide = to_wide_null(label);
         unsafe {
@@ -233,7 +319,11 @@ fn populate_loudness_combo(state: &PanelState) {
             );
         }
     }
-    let idx = state.config.system_loudness_eq.to_index();
+    let idx = if state.config.system_loudness_eq.enabled {
+        state.config.system_loudness_eq.preset.to_index()
+    } else {
+        0
+    };
     unsafe {
         SendMessageW(
             state.ui.loudness_combo,
@@ -266,6 +356,10 @@ fn apply_language_texts(hwnd: HWND, state: &mut PanelState) {
     set_window_text(ui.lbl_system_gain, s.label_system_gain);
     set_window_text(ui.ducking_check, s.check_ducking);
     set_window_text(ui.lbl_loudness, s.label_loudness_eq);
+    set_window_text(ui.lbl_loud_target, s.label_loudness_target);
+    set_window_text(ui.lbl_loud_boost, s.label_loudness_boost);
+    set_window_text(ui.lbl_loud_comp, s.label_loudness_comp);
+    set_window_text(ui.lbl_loud_release, s.label_loudness_release);
     set_window_text(ui.group_bg, s.group_background);
     set_window_text(ui.hide_tray_check, s.check_hide_tray);
     set_window_text(ui.start_min_check, s.check_start_minimized);
@@ -725,10 +819,21 @@ unsafe extern "system" fn panel_wnd_proc(
                         SendMessageW(state.ui.loudness_combo, CB_GETCURSEL, None, None).0
                     };
                     if sel >= 0 {
-                        let mode = LoudnessEqMode::from_index(sel as usize);
-                        state.config.system_loudness_eq = mode;
+                        let preset = LoudnessPreset::from_index(sel as usize);
+                        let next = if preset == LoudnessPreset::Custom {
+                            LoudnessEqConfig {
+                                enabled: true,
+                                preset: LoudnessPreset::Custom,
+                                ..state.config.system_loudness_eq
+                            }
+                            .sanitized()
+                        } else {
+                            LoudnessEqConfig::from_preset(preset)
+                        };
+                        state.config.system_loudness_eq = next;
+                        sync_loudness_sliders(&state.ui, next);
                         let _ = state.config.save_default();
-                        let _ = state.cmd_tx.send(UiCommand::SetSystemLoudnessEq(mode));
+                        let _ = state.cmd_tx.send(UiCommand::SetSystemLoudnessEq(next));
                     }
                 } else if cmd_id == ID_COMBO_LANGUAGE && notify_code == CBN_SELCHANGE_CODE {
                     let sel = unsafe {
@@ -749,7 +854,16 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_HSCROLL => {
             if !state_ptr.is_null() {
                 let state = unsafe { &mut *state_ptr };
-                send_gain_update(state);
+                let src = HWND(lparam.0 as *mut std::ffi::c_void);
+                if src == state.ui.loud_target_slider
+                    || src == state.ui.loud_boost_slider
+                    || src == state.ui.loud_comp_slider
+                    || src == state.ui.loud_release_slider
+                {
+                    send_loudness_slider_update(state);
+                } else {
+                    send_gain_update(state);
+                }
             }
             LRESULT(0)
         }
@@ -901,6 +1015,31 @@ pub fn run_control_panel(
                 (config.system_gain_db.round() as i32 + 36).clamp(0, 36) as isize,
             )),
         );
+        SendMessageW(
+            ui.loud_target_slider,
+            TBM_SETRANGE,
+            Some(WPARAM(1)),
+            Some(LPARAM(20 << 16)),
+        );
+        SendMessageW(
+            ui.loud_boost_slider,
+            TBM_SETRANGE,
+            Some(WPARAM(1)),
+            Some(LPARAM(24 << 16)),
+        );
+        SendMessageW(
+            ui.loud_comp_slider,
+            TBM_SETRANGE,
+            Some(WPARAM(1)),
+            Some(LPARAM(50 << 16)),
+        );
+        SendMessageW(
+            ui.loud_release_slider,
+            TBM_SETRANGE,
+            Some(WPARAM(1)),
+            Some(LPARAM(75 << 16)),
+        );
+        sync_loudness_sliders(&ui, config.system_loudness_eq);
         if config.auto_route_default_device {
             SendMessageW(
                 ui.auto_route_check,

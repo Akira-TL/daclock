@@ -30,6 +30,10 @@ pub(crate) const ID_SLIDER_SYSTEM: usize = 2022;
 pub(crate) const ID_LABEL_SYSTEM: usize = 2023;
 pub(crate) const ID_CHECK_DUCKING: usize = 2024;
 pub(crate) const ID_COMBO_LOUDNESS: usize = 2025;
+pub(crate) const ID_SLIDER_LOUD_TARGET: usize = 2026;
+pub(crate) const ID_SLIDER_LOUD_BOOST: usize = 2027;
+pub(crate) const ID_SLIDER_LOUD_COMP: usize = 2028;
+pub(crate) const ID_SLIDER_LOUD_RELEASE: usize = 2029;
 pub(crate) const ID_CHECK_HIDE_TRAY: usize = 2040;
 pub(crate) const ID_CHECK_START_MINIMIZED: usize = 2041;
 pub(crate) const ID_COMBO_LANGUAGE: usize = 2042;
@@ -68,6 +72,18 @@ pub(crate) struct PanelControls {
     pub(crate) ducking_check: HWND,
     pub(crate) lbl_loudness: HWND,
     pub(crate) loudness_combo: HWND,
+    pub(crate) lbl_loud_target: HWND,
+    pub(crate) loud_target_slider: HWND,
+    pub(crate) loud_target_val: HWND,
+    pub(crate) lbl_loud_boost: HWND,
+    pub(crate) loud_boost_slider: HWND,
+    pub(crate) loud_boost_val: HWND,
+    pub(crate) lbl_loud_comp: HWND,
+    pub(crate) loud_comp_slider: HWND,
+    pub(crate) loud_comp_val: HWND,
+    pub(crate) lbl_loud_release: HWND,
+    pub(crate) loud_release_slider: HWND,
+    pub(crate) loud_release_val: HWND,
     pub(crate) group_bg: HWND,
     pub(crate) hide_tray_check: HWND,
     pub(crate) start_min_check: HWND,
@@ -280,7 +296,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.group_mixer,
         group_style,
-        Rect(18, 436, 588, 128),
+        Rect(18, 436, 588, 184),
         0,
         font,
     );
@@ -361,8 +377,117 @@ pub(crate) fn create_panel_controls(
         "COMBOBOX",
         "",
         combo_style,
-        Rect(144, 532, 444, 160),
+        Rect(144, 532, 444, 180),
         ID_COMBO_LOUDNESS,
+        font,
+    );
+    let eq = config.system_loudness_eq;
+    let lbl_loud_target = create_control(
+        hwnd,
+        "STATIC",
+        s.label_loudness_target,
+        static_style,
+        Rect(32, 564, 68, 20),
+        0,
+        font,
+    );
+    let loud_target_slider = create_control(
+        hwnd,
+        trackbar_class,
+        "",
+        WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
+        Rect(102, 560, 134, 24),
+        ID_SLIDER_LOUD_TARGET,
+        font,
+    );
+    let loud_target_val = create_control(
+        hwnd,
+        "STATIC",
+        &format!("{:.0} LUFS", eq.target_lufs),
+        static_style,
+        Rect(238, 564, 62, 20),
+        0,
+        font,
+    );
+    let lbl_loud_boost = create_control(
+        hwnd,
+        "STATIC",
+        s.label_loudness_boost,
+        static_style,
+        Rect(312, 564, 68, 20),
+        0,
+        font,
+    );
+    let loud_boost_slider = create_control(
+        hwnd,
+        trackbar_class,
+        "",
+        WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
+        Rect(382, 560, 146, 24),
+        ID_SLIDER_LOUD_BOOST,
+        font,
+    );
+    let loud_boost_val = create_control(
+        hwnd,
+        "STATIC",
+        &format!("+{:.0} dB", eq.max_boost_db),
+        static_style,
+        Rect(532, 564, 58, 20),
+        0,
+        font,
+    );
+    let lbl_loud_comp = create_control(
+        hwnd,
+        "STATIC",
+        s.label_loudness_comp,
+        static_style,
+        Rect(32, 592, 68, 20),
+        0,
+        font,
+    );
+    let loud_comp_slider = create_control(
+        hwnd,
+        trackbar_class,
+        "",
+        WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
+        Rect(102, 588, 134, 24),
+        ID_SLIDER_LOUD_COMP,
+        font,
+    );
+    let loud_comp_val = create_control(
+        hwnd,
+        "STATIC",
+        &format!("{:.1}:1", eq.compression_ratio),
+        static_style,
+        Rect(238, 592, 62, 20),
+        0,
+        font,
+    );
+    let lbl_loud_release = create_control(
+        hwnd,
+        "STATIC",
+        s.label_loudness_release,
+        static_style,
+        Rect(312, 592, 68, 20),
+        0,
+        font,
+    );
+    let loud_release_slider = create_control(
+        hwnd,
+        trackbar_class,
+        "",
+        WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
+        Rect(382, 588, 146, 24),
+        ID_SLIDER_LOUD_RELEASE,
+        font,
+    );
+    let loud_release_val = create_control(
+        hwnd,
+        "STATIC",
+        &format!("{:.0} ms", eq.release_ms),
+        static_style,
+        Rect(532, 592, 58, 20),
+        0,
         font,
     );
 
@@ -371,7 +496,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.group_background,
         group_style,
-        Rect(18, 572, 588, 96),
+        Rect(18, 628, 588, 96),
         0,
         font,
     );
@@ -380,7 +505,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.check_hide_tray,
         check_style,
-        Rect(32, 594, 556, 22),
+        Rect(32, 650, 556, 22),
         ID_CHECK_HIDE_TRAY,
         font,
     );
@@ -389,7 +514,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.check_start_minimized,
         check_style,
-        Rect(32, 618, 556, 22),
+        Rect(32, 674, 556, 22),
         ID_CHECK_START_MINIMIZED,
         font,
     );
@@ -398,7 +523,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         s.label_language,
         static_style,
-        Rect(32, 642, 108, 22),
+        Rect(32, 698, 108, 22),
         0,
         font,
     );
@@ -407,7 +532,7 @@ pub(crate) fn create_panel_controls(
         "COMBOBOX",
         "",
         combo_style,
-        Rect(144, 638, 166, 160),
+        Rect(144, 694, 166, 160),
         ID_COMBO_LANGUAGE,
         font,
     );
@@ -416,7 +541,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.btn_check_update,
         btn_style,
-        Rect(320, 638, 84, 26),
+        Rect(320, 694, 84, 26),
         ID_BTN_CHECK_UPDATE,
         font,
     );
@@ -425,7 +550,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.btn_hide_to_bg,
         btn_style,
-        Rect(412, 638, 84, 26),
+        Rect(412, 694, 84, 26),
         ID_BTN_HIDE_TO_BG,
         font,
     );
@@ -434,7 +559,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.btn_quit_app,
         btn_style,
-        Rect(504, 638, 88, 26),
+        Rect(504, 694, 88, 26),
         ID_BTN_QUIT_APP,
         font,
     );
@@ -470,6 +595,18 @@ pub(crate) fn create_panel_controls(
         ducking_check,
         lbl_loudness,
         loudness_combo,
+        lbl_loud_target,
+        loud_target_slider,
+        loud_target_val,
+        lbl_loud_boost,
+        loud_boost_slider,
+        loud_boost_val,
+        lbl_loud_comp,
+        loud_comp_slider,
+        loud_comp_val,
+        lbl_loud_release,
+        loud_release_slider,
+        loud_release_val,
         group_bg,
         hide_tray_check,
         start_min_check,

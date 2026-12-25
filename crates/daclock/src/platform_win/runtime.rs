@@ -437,8 +437,8 @@ pub fn run_host(mut config: HostConfig, show_panel_on_start: bool) -> Result<(),
                         UiCommand::SetGain(gain) => {
                             let _ = engine.set_gain_and_ducking(gain);
                         }
-                        UiCommand::SetSystemLoudnessEq(mode) => {
-                            engine.set_system_loudness_eq(mode);
+                        UiCommand::SetSystemLoudnessEq(cfg) => {
+                            engine.set_system_loudness_eq(cfg);
                         }
                         UiCommand::SetLanguage(lang) => {
                             active_lang = lang;
