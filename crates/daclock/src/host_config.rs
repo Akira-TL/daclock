@@ -6,7 +6,29 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::EngineConfig;
 use crate::i18n::UiLanguage;
-use crate::loudness::LoudnessEqConfig;
+use crate::loudness::{LoudnessEqConfig, LoudnessPreset};
+
+fn deserialize_loudness_eq_compat<'de, D>(deserializer: D) -> Result<LoudnessEqConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::String(s) => {
+            let preset = match s.as_str() {
+                "standard" | "media" => LoudnessPreset::Media,
+                "gaming" => LoudnessPreset::Gaming,
+                "night" => LoudnessPreset::Night,
+                _ => LoudnessPreset::Off,
+            };
+            Ok(LoudnessEqConfig::from_preset(preset))
+        }
+        serde_json::Value::Object(_) => Ok(serde_json::from_value::<LoudnessEqConfig>(val)
+            .unwrap_or_default()
+            .sanitized()),
+        _ => Ok(LoudnessEqConfig::default()),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,6 +47,7 @@ pub struct HostConfig {
     pub system_gain_db: f32,
     pub ducking_enabled: bool,
     pub ducking_attenuation_db: f32,
+    #[serde(default, deserialize_with = "deserialize_loudness_eq_compat")]
     pub system_loudness_eq: LoudnessEqConfig,
     pub hide_tray_icon: bool,
     pub start_minimized: bool,
@@ -109,5 +132,24 @@ impl HostConfig {
             ducking_enabled: self.ducking_enabled,
             ducking_attenuation_db: self.ducking_attenuation_db,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_legacy_string_loudness_eq_without_losing_physical_device() {
+        let raw = r#"{
+            "physical_device_id": "dac-usb-01",
+            "virtual_device_id": "vb-cable-01",
+            "system_loudness_eq": "gaming"
+        }"#;
+        let parsed: HostConfig = serde_json::from_str(raw).expect("legacy config must parse");
+        assert_eq!(parsed.physical_device_id.as_deref(), Some("dac-usb-01"));
+        assert_eq!(parsed.virtual_device_id.as_deref(), Some("vb-cable-01"));
+        assert!(parsed.system_loudness_eq.enabled);
+        assert_eq!(parsed.system_loudness_eq.preset, LoudnessPreset::Gaming);
     }
 }
