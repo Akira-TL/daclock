@@ -4,7 +4,7 @@ Unicode True
 !include "LogicLib.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.2.2"
+  !define APP_VERSION "0.2.3"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "..\..\dist\installer-stage"

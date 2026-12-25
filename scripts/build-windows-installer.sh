@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_VERSION="${1:-0.2.2}"
+APP_VERSION="${1:-0.2.3}"
 EMBED_VBCABLE="${EMBED_VBCABLE:-1}"
 DACLOCK_BIN="${ROOT_DIR}/target/x86_64-pc-windows-msvc/release/daclock.exe"
 VBCABLE_ZIP="${VBCABLE_ZIP_PATH:-${ROOT_DIR}/../bitaria/dist/vendor-cache/VBCABLE_Driver_Pack45.zip}"
