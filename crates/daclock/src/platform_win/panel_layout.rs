@@ -24,8 +24,6 @@ pub(crate) const ID_BTN_DOWNLOAD_VBCABLE: usize = 2007;
 pub(crate) const ID_RADIO_AUTO: usize = 2010;
 pub(crate) const ID_RADIO_FOCUS: usize = 2011;
 pub(crate) const ID_RADIO_GAMING: usize = 2012;
-pub(crate) const ID_SLIDER_PRIMARY: usize = 2020;
-pub(crate) const ID_LABEL_PRIMARY: usize = 2021;
 pub(crate) const ID_SLIDER_SYSTEM: usize = 2022;
 pub(crate) const ID_LABEL_SYSTEM: usize = 2023;
 pub(crate) const ID_CHECK_DUCKING: usize = 2024;
@@ -63,9 +61,6 @@ pub(crate) struct PanelControls {
     pub(crate) radio_focus: HWND,
     pub(crate) radio_gaming: HWND,
     pub(crate) group_mixer: HWND,
-    pub(crate) lbl_primary_gain: HWND,
-    pub(crate) primary_slider: HWND,
-    pub(crate) primary_label: HWND,
     pub(crate) lbl_system_gain: HWND,
     pub(crate) system_slider: HWND,
     pub(crate) system_label: HWND,
@@ -296,35 +291,8 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.group_mixer,
         group_style,
-        Rect(18, 436, 588, 184),
+        Rect(18, 436, 588, 158),
         0,
-        font,
-    );
-    let lbl_primary_gain = create_control(
-        hwnd,
-        "STATIC",
-        s.label_primary_gain,
-        static_style,
-        Rect(32, 460, 108, 22),
-        0,
-        font,
-    );
-    let primary_slider = create_control(
-        hwnd,
-        trackbar_class,
-        "",
-        WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
-        Rect(144, 456, 356, 26),
-        ID_SLIDER_PRIMARY,
-        font,
-    );
-    let primary_label = create_control(
-        hwnd,
-        "STATIC",
-        &format!("{:>3.0} dB", config.primary_gain_db),
-        static_style,
-        Rect(508, 460, 84, 22),
-        ID_LABEL_PRIMARY,
         font,
     );
     let lbl_system_gain = create_control(
@@ -332,7 +300,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         s.label_system_gain,
         static_style,
-        Rect(32, 486, 108, 22),
+        Rect(32, 460, 108, 22),
         0,
         font,
     );
@@ -341,16 +309,22 @@ pub(crate) fn create_panel_controls(
         trackbar_class,
         "",
         WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
-        Rect(144, 482, 356, 26),
+        Rect(144, 456, 356, 26),
         ID_SLIDER_SYSTEM,
         font,
     );
+    let sys_db = config.system_gain_db.clamp(-36.0, 12.0);
+    let sys_text = if sys_db > 0.05 {
+        format!("+{sys_db:.0} dB")
+    } else {
+        format!("{sys_db:.0} dB")
+    };
     let system_label = create_control(
         hwnd,
         "STATIC",
-        &format!("{:>3.0} dB", config.system_gain_db),
+        &sys_text,
         static_style,
-        Rect(508, 486, 84, 22),
+        Rect(508, 460, 84, 22),
         ID_LABEL_SYSTEM,
         font,
     );
@@ -359,7 +333,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.check_ducking,
         check_style,
-        Rect(32, 510, 520, 20),
+        Rect(32, 484, 520, 20),
         ID_CHECK_DUCKING,
         font,
     );
@@ -368,7 +342,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         s.label_loudness_eq,
         static_style,
-        Rect(32, 536, 108, 22),
+        Rect(32, 510, 108, 22),
         0,
         font,
     );
@@ -377,7 +351,7 @@ pub(crate) fn create_panel_controls(
         "COMBOBOX",
         "",
         combo_style,
-        Rect(144, 532, 444, 180),
+        Rect(144, 506, 444, 180),
         ID_COMBO_LOUDNESS,
         font,
     );
@@ -387,7 +361,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         s.label_loudness_target,
         static_style,
-        Rect(32, 564, 68, 20),
+        Rect(32, 538, 68, 20),
         0,
         font,
     );
@@ -396,7 +370,7 @@ pub(crate) fn create_panel_controls(
         trackbar_class,
         "",
         WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
-        Rect(102, 560, 134, 24),
+        Rect(102, 534, 134, 24),
         ID_SLIDER_LOUD_TARGET,
         font,
     );
@@ -405,7 +379,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         &format!("{:.0} LUFS", eq.target_lufs),
         static_style,
-        Rect(238, 564, 62, 20),
+        Rect(238, 538, 62, 20),
         0,
         font,
     );
@@ -414,7 +388,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         s.label_loudness_boost,
         static_style,
-        Rect(312, 564, 68, 20),
+        Rect(312, 538, 68, 20),
         0,
         font,
     );
@@ -423,7 +397,7 @@ pub(crate) fn create_panel_controls(
         trackbar_class,
         "",
         WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
-        Rect(382, 560, 146, 24),
+        Rect(382, 534, 146, 24),
         ID_SLIDER_LOUD_BOOST,
         font,
     );
@@ -432,7 +406,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         &format!("+{:.0} dB", eq.max_boost_db),
         static_style,
-        Rect(532, 564, 58, 20),
+        Rect(532, 538, 58, 20),
         0,
         font,
     );
@@ -441,7 +415,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         s.label_loudness_comp,
         static_style,
-        Rect(32, 592, 68, 20),
+        Rect(32, 566, 68, 20),
         0,
         font,
     );
@@ -450,7 +424,7 @@ pub(crate) fn create_panel_controls(
         trackbar_class,
         "",
         WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
-        Rect(102, 588, 134, 24),
+        Rect(102, 562, 134, 24),
         ID_SLIDER_LOUD_COMP,
         font,
     );
@@ -459,7 +433,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         &format!("{:.1}:1", eq.compression_ratio),
         static_style,
-        Rect(238, 592, 62, 20),
+        Rect(238, 566, 62, 20),
         0,
         font,
     );
@@ -468,7 +442,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         s.label_loudness_release,
         static_style,
-        Rect(312, 592, 68, 20),
+        Rect(312, 566, 68, 20),
         0,
         font,
     );
@@ -477,7 +451,7 @@ pub(crate) fn create_panel_controls(
         trackbar_class,
         "",
         WINDOW_STYLE(TBS_AUTOTICKS) | WS_TABSTOP,
-        Rect(382, 588, 146, 24),
+        Rect(382, 562, 146, 24),
         ID_SLIDER_LOUD_RELEASE,
         font,
     );
@@ -486,7 +460,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         &format!("{:.0} ms", eq.release_ms),
         static_style,
-        Rect(532, 592, 58, 20),
+        Rect(532, 566, 58, 20),
         0,
         font,
     );
@@ -496,7 +470,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.group_background,
         group_style,
-        Rect(18, 628, 588, 96),
+        Rect(18, 602, 588, 96),
         0,
         font,
     );
@@ -505,7 +479,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.check_hide_tray,
         check_style,
-        Rect(32, 650, 556, 22),
+        Rect(32, 624, 556, 22),
         ID_CHECK_HIDE_TRAY,
         font,
     );
@@ -514,7 +488,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.check_start_minimized,
         check_style,
-        Rect(32, 674, 556, 22),
+        Rect(32, 648, 556, 22),
         ID_CHECK_START_MINIMIZED,
         font,
     );
@@ -523,7 +497,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         s.label_language,
         static_style,
-        Rect(32, 698, 108, 22),
+        Rect(32, 672, 108, 22),
         0,
         font,
     );
@@ -532,7 +506,7 @@ pub(crate) fn create_panel_controls(
         "COMBOBOX",
         "",
         combo_style,
-        Rect(144, 694, 166, 160),
+        Rect(144, 668, 166, 160),
         ID_COMBO_LANGUAGE,
         font,
     );
@@ -541,7 +515,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.btn_check_update,
         btn_style,
-        Rect(320, 694, 84, 26),
+        Rect(320, 668, 84, 26),
         ID_BTN_CHECK_UPDATE,
         font,
     );
@@ -550,7 +524,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.btn_hide_to_bg,
         btn_style,
-        Rect(412, 694, 84, 26),
+        Rect(412, 668, 84, 26),
         ID_BTN_HIDE_TO_BG,
         font,
     );
@@ -559,7 +533,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.btn_quit_app,
         btn_style,
-        Rect(504, 694, 88, 26),
+        Rect(504, 668, 88, 26),
         ID_BTN_QUIT_APP,
         font,
     );
@@ -586,9 +560,6 @@ pub(crate) fn create_panel_controls(
         radio_focus,
         radio_gaming,
         group_mixer,
-        lbl_primary_gain,
-        primary_slider,
-        primary_label,
         lbl_system_gain,
         system_slider,
         system_label,

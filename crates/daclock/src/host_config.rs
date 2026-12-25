@@ -127,8 +127,8 @@ impl HostConfig {
 
     pub fn to_gain_config(&self) -> GainConfig {
         GainConfig {
-            primary_gain_db: self.primary_gain_db,
-            system_gain_db: self.system_gain_db,
+            primary_gain_db: 0.0,
+            system_gain_db: self.system_gain_db.clamp(-36.0, 12.0),
             ducking_enabled: self.ducking_enabled,
             ducking_attenuation_db: self.ducking_attenuation_db,
         }

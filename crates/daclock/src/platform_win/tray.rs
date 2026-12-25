@@ -66,7 +66,7 @@ const CMD_TRAY_SWITCH_LANG: usize = 1011;
 const CMD_EXIT: usize = 1099;
 
 const WINDOW_W: i32 = 640;
-const WINDOW_H: i32 = 772;
+const WINDOW_H: i32 = 746;
 const BST_CHECKED_VAL: usize = 1;
 const CBN_SELCHANGE_CODE: usize = 1;
 const TBM_GETPOS: u32 = 0x0400;
@@ -352,7 +352,6 @@ fn apply_language_texts(hwnd: HWND, state: &mut PanelState) {
     set_window_text(ui.radio_focus, s.radio_focus);
     set_window_text(ui.radio_gaming, s.radio_gaming);
     set_window_text(ui.group_mixer, s.group_mixer);
-    set_window_text(ui.lbl_primary_gain, s.label_primary_gain);
     set_window_text(ui.lbl_system_gain, s.label_system_gain);
     set_window_text(ui.ducking_check, s.check_ducking);
     set_window_text(ui.lbl_loudness, s.label_loudness_eq);
@@ -510,21 +509,22 @@ fn sync_mode_radios(state: &PanelState, mode: OperatingMode) {
 }
 
 fn send_gain_update(state: &mut PanelState) {
-    let primary_pos =
-        unsafe { SendMessageW(state.ui.primary_slider, TBM_GETPOS, None, None).0 as i32 };
     let system_pos =
         unsafe { SendMessageW(state.ui.system_slider, TBM_GETPOS, None, None).0 as i32 };
-    let primary_db = (primary_pos - 24) as f32;
-    let system_db = (system_pos - 36) as f32;
+    let system_db = (system_pos - 36).clamp(-36, 12) as f32;
     let ducking = is_checked(state.ui.ducking_check);
 
-    state.config.primary_gain_db = primary_db;
+    state.config.primary_gain_db = 0.0;
     state.config.system_gain_db = system_db;
     state.config.ducking_enabled = ducking;
     let _ = state.config.save_default();
 
-    set_window_text(state.ui.primary_label, &format!("{primary_db:>3.0} dB"));
-    set_window_text(state.ui.system_label, &format!("{system_db:>3.0} dB"));
+    let sys_text = if system_db > 0.05 {
+        format!("+{system_db:.0} dB")
+    } else {
+        format!("{system_db:.0} dB")
+    };
+    set_window_text(state.ui.system_label, &sys_text);
     let _ = state
         .cmd_tx
         .send(UiCommand::SetGain(state.config.to_gain_config()));
@@ -988,31 +988,17 @@ pub fn run_control_panel(
         let ui = create_panel_controls(hwnd, font, s, &config);
 
         SendMessageW(
-            ui.primary_slider,
-            TBM_SETRANGE,
-            Some(WPARAM(1)),
-            Some(LPARAM(24 << 16)),
-        );
-        SendMessageW(
-            ui.primary_slider,
-            TBM_SETPOS,
-            Some(WPARAM(1)),
-            Some(LPARAM(
-                (config.primary_gain_db.round() as i32 + 24).clamp(0, 24) as isize,
-            )),
-        );
-        SendMessageW(
             ui.system_slider,
             TBM_SETRANGE,
             Some(WPARAM(1)),
-            Some(LPARAM(36 << 16)),
+            Some(LPARAM(48 << 16)),
         );
         SendMessageW(
             ui.system_slider,
             TBM_SETPOS,
             Some(WPARAM(1)),
             Some(LPARAM(
-                (config.system_gain_db.round() as i32 + 36).clamp(0, 36) as isize,
+                (config.system_gain_db.round() as i32 + 36).clamp(0, 48) as isize,
             )),
         );
         SendMessageW(
