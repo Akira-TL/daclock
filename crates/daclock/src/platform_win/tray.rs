@@ -31,11 +31,12 @@ use windows::core::PCWSTR;
 
 use crate::host_config::HostConfig;
 use crate::i18n::{ResolvedLang, UiLanguage, mode_label, strings};
+use crate::loudness::LoudnessEqMode;
 use crate::platform_win::panel_layout::{
     ID_BTN_APPLY, ID_BTN_CHECK_UPDATE, ID_BTN_DOWNLOAD_VBCABLE, ID_BTN_HIDE_TO_BG, ID_BTN_QUIT_APP,
     ID_BTN_REFRESH, ID_CHECK_DUCKING, ID_CHECK_HIDE_TRAY, ID_CHECK_START_MINIMIZED,
-    ID_COMBO_LANGUAGE, ID_COMBO_PHYSICAL, ID_RADIO_AUTO, ID_RADIO_FOCUS, ID_RADIO_GAMING,
-    PanelControls, create_panel_controls,
+    ID_COMBO_LANGUAGE, ID_COMBO_LOUDNESS, ID_COMBO_PHYSICAL, ID_RADIO_AUTO, ID_RADIO_FOCUS,
+    ID_RADIO_GAMING, PanelControls, create_panel_controls,
 };
 use crate::platform_win::wasapi::{
     EndpointInfo, ExclusiveFormatOption, enumerate_render_endpoints, probe_device_exclusive_formats,
@@ -65,7 +66,7 @@ const CMD_TRAY_SWITCH_LANG: usize = 1011;
 const CMD_EXIT: usize = 1099;
 
 const WINDOW_W: i32 = 640;
-const WINDOW_H: i32 = 684;
+const WINDOW_H: i32 = 716;
 const BST_CHECKED_VAL: usize = 1;
 const CBN_SELCHANGE_CODE: usize = 1;
 const TBM_GETPOS: u32 = 0x0400;
@@ -80,6 +81,7 @@ pub enum UiCommand {
     },
     SetMode(OperatingMode),
     SetGain(GainConfig),
+    SetSystemLoudnessEq(LoudnessEqMode),
     SetLanguage(ResolvedLang),
 }
 
@@ -210,6 +212,38 @@ fn populate_language_combo(state: &PanelState) {
     }
 }
 
+fn populate_loudness_combo(state: &PanelState) {
+    let s = strings(state.lang);
+    unsafe {
+        SendMessageW(state.ui.loudness_combo, CB_RESETCONTENT, None, None);
+    }
+    for label in [
+        s.loudness_off,
+        s.loudness_standard,
+        s.loudness_gaming,
+        s.loudness_night,
+    ] {
+        let wide = to_wide_null(label);
+        unsafe {
+            SendMessageW(
+                state.ui.loudness_combo,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(wide.as_ptr() as isize)),
+            );
+        }
+    }
+    let idx = state.config.system_loudness_eq.to_index();
+    unsafe {
+        SendMessageW(
+            state.ui.loudness_combo,
+            CB_SETCURSEL,
+            Some(WPARAM(idx)),
+            None,
+        );
+    }
+}
+
 fn apply_language_texts(hwnd: HWND, state: &mut PanelState) {
     let s = strings(state.lang);
     let ui = &state.ui;
@@ -231,6 +265,7 @@ fn apply_language_texts(hwnd: HWND, state: &mut PanelState) {
     set_window_text(ui.lbl_primary_gain, s.label_primary_gain);
     set_window_text(ui.lbl_system_gain, s.label_system_gain);
     set_window_text(ui.ducking_check, s.check_ducking);
+    set_window_text(ui.lbl_loudness, s.label_loudness_eq);
     set_window_text(ui.group_bg, s.group_background);
     set_window_text(ui.hide_tray_check, s.check_hide_tray);
     set_window_text(ui.start_min_check, s.check_start_minimized);
@@ -238,6 +273,7 @@ fn apply_language_texts(hwnd: HWND, state: &mut PanelState) {
     set_window_text(ui.btn_check_update, s.btn_check_update);
     set_window_text(ui.btn_hide_to_bg, s.btn_hide_to_bg);
     set_window_text(ui.btn_quit_app, s.btn_quit_app);
+    populate_loudness_combo(state);
     populate_language_combo(state);
     populate_device_combos(state);
     sync_tray_icon(hwnd, state, !state.config.hide_tray_icon);
@@ -684,6 +720,16 @@ unsafe extern "system" fn panel_wnd_proc(
                 let notify_code = (wparam.0 >> 16) & 0xFFFF;
                 if cmd_id == ID_COMBO_PHYSICAL && notify_code == CBN_SELCHANGE_CODE {
                     populate_format_combo(state);
+                } else if cmd_id == ID_COMBO_LOUDNESS && notify_code == CBN_SELCHANGE_CODE {
+                    let sel = unsafe {
+                        SendMessageW(state.ui.loudness_combo, CB_GETCURSEL, None, None).0
+                    };
+                    if sel >= 0 {
+                        let mode = LoudnessEqMode::from_index(sel as usize);
+                        state.config.system_loudness_eq = mode;
+                        let _ = state.config.save_default();
+                        let _ = state.cmd_tx.send(UiCommand::SetSystemLoudnessEq(mode));
+                    }
                 } else if cmd_id == ID_COMBO_LANGUAGE && notify_code == CBN_SELCHANGE_CODE {
                     let sel = unsafe {
                         SendMessageW(state.ui.language_combo, CB_GETCURSEL, None, None).0
@@ -908,6 +954,7 @@ pub fn run_control_panel(
             font,
             ui,
         });
+        populate_loudness_combo(&panel_state);
         populate_language_combo(&panel_state);
         populate_device_combos(&mut panel_state);
         sync_mode_radios(&panel_state, initial_mode);

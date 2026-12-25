@@ -47,6 +47,7 @@ fn ducking_smoothly_attenuates_and_recovers_after_system_goes_silent() {
         silence_threshold: 8,
         silence_hysteresis_blocks: 2,
         auto_route_default_device: false,
+        ..EngineConfig::default()
     };
     let mut engine = DacLockEngine::new(backend, config).expect("engine should initialize");
     engine

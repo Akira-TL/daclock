@@ -130,6 +130,7 @@ fn silent_bypass_passes_16_24_and_32_bit_samples_bit_exact_after_hysteresis() {
         silence_threshold: 8,
         silence_hysteresis_blocks: 2,
         auto_route_default_device: false,
+        ..EngineConfig::default()
     };
     let mut engine = DacLockEngine::new(backend, config).expect("engine should initialize");
     engine

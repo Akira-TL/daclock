@@ -29,6 +29,7 @@ pub(crate) const ID_LABEL_PRIMARY: usize = 2021;
 pub(crate) const ID_SLIDER_SYSTEM: usize = 2022;
 pub(crate) const ID_LABEL_SYSTEM: usize = 2023;
 pub(crate) const ID_CHECK_DUCKING: usize = 2024;
+pub(crate) const ID_COMBO_LOUDNESS: usize = 2025;
 pub(crate) const ID_CHECK_HIDE_TRAY: usize = 2040;
 pub(crate) const ID_CHECK_START_MINIMIZED: usize = 2041;
 pub(crate) const ID_COMBO_LANGUAGE: usize = 2042;
@@ -65,6 +66,8 @@ pub(crate) struct PanelControls {
     pub(crate) system_slider: HWND,
     pub(crate) system_label: HWND,
     pub(crate) ducking_check: HWND,
+    pub(crate) lbl_loudness: HWND,
+    pub(crate) loudness_combo: HWND,
     pub(crate) group_bg: HWND,
     pub(crate) hide_tray_check: HWND,
     pub(crate) start_min_check: HWND,
@@ -277,7 +280,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.group_mixer,
         group_style,
-        Rect(18, 436, 588, 96),
+        Rect(18, 436, 588, 128),
         0,
         font,
     );
@@ -344,13 +347,31 @@ pub(crate) fn create_panel_controls(
         ID_CHECK_DUCKING,
         font,
     );
+    let lbl_loudness = create_control(
+        hwnd,
+        "STATIC",
+        s.label_loudness_eq,
+        static_style,
+        Rect(32, 536, 108, 22),
+        0,
+        font,
+    );
+    let loudness_combo = create_control(
+        hwnd,
+        "COMBOBOX",
+        "",
+        combo_style,
+        Rect(144, 532, 444, 160),
+        ID_COMBO_LOUDNESS,
+        font,
+    );
 
     let group_bg = create_control(
         hwnd,
         "BUTTON",
         s.group_background,
         group_style,
-        Rect(18, 540, 588, 96),
+        Rect(18, 572, 588, 96),
         0,
         font,
     );
@@ -359,7 +380,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.check_hide_tray,
         check_style,
-        Rect(32, 562, 556, 22),
+        Rect(32, 594, 556, 22),
         ID_CHECK_HIDE_TRAY,
         font,
     );
@@ -368,7 +389,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.check_start_minimized,
         check_style,
-        Rect(32, 586, 556, 22),
+        Rect(32, 618, 556, 22),
         ID_CHECK_START_MINIMIZED,
         font,
     );
@@ -377,7 +398,7 @@ pub(crate) fn create_panel_controls(
         "STATIC",
         s.label_language,
         static_style,
-        Rect(32, 610, 108, 22),
+        Rect(32, 642, 108, 22),
         0,
         font,
     );
@@ -386,7 +407,7 @@ pub(crate) fn create_panel_controls(
         "COMBOBOX",
         "",
         combo_style,
-        Rect(144, 606, 166, 160),
+        Rect(144, 638, 166, 160),
         ID_COMBO_LANGUAGE,
         font,
     );
@@ -395,7 +416,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.btn_check_update,
         btn_style,
-        Rect(320, 606, 84, 26),
+        Rect(320, 638, 84, 26),
         ID_BTN_CHECK_UPDATE,
         font,
     );
@@ -404,7 +425,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.btn_hide_to_bg,
         btn_style,
-        Rect(412, 606, 84, 26),
+        Rect(412, 638, 84, 26),
         ID_BTN_HIDE_TO_BG,
         font,
     );
@@ -413,7 +434,7 @@ pub(crate) fn create_panel_controls(
         "BUTTON",
         s.btn_quit_app,
         btn_style,
-        Rect(504, 606, 88, 26),
+        Rect(504, 638, 88, 26),
         ID_BTN_QUIT_APP,
         font,
     );
@@ -447,6 +468,8 @@ pub(crate) fn create_panel_controls(
         system_slider,
         system_label,
         ducking_check,
+        lbl_loudness,
+        loudness_combo,
         group_bg,
         hide_tray_check,
         start_min_check,

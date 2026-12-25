@@ -3,6 +3,7 @@ use thiserror::Error;
 
 use crate::backend::{AudioBackend, BackendError};
 use crate::dsp::{LoopbackResampler, ResamplerError, SoftLimiterMixer};
+use crate::loudness::{LoudnessEqMode, SystemLoudnessEqualizer};
 
 const DEFAULT_SCRATCH_SAMPLES: usize = 4096;
 const CONVERTED_INPUT_CHUNK_SAMPLES: usize = 512;
@@ -15,6 +16,7 @@ pub struct EngineConfig {
     pub silence_threshold: i32,
     pub silence_hysteresis_blocks: u32,
     pub auto_route_default_device: bool,
+    pub system_loudness_eq: LoudnessEqMode,
 }
 
 impl Default for EngineConfig {
@@ -24,6 +26,7 @@ impl Default for EngineConfig {
             silence_threshold: 16,
             silence_hysteresis_blocks: 3,
             auto_route_default_device: true,
+            system_loudness_eq: LoudnessEqMode::Off,
         }
     }
 }
@@ -93,6 +96,7 @@ pub struct DacLockEngine<B: AudioBackend> {
     system_is_silent: bool,
     primary_resampler: LoopbackResampler,
     resampler: LoopbackResampler,
+    system_loudness_eq: SystemLoudnessEqualizer,
     mixer: SoftLimiterMixer,
     scratch: ScratchBuffers,
 }
@@ -117,6 +121,11 @@ impl<B: AudioBackend> DacLockEngine<B> {
             LoopbackResampler::new(initial_rate, initial_rate, usize::from(DEFAULT_CHANNELS))?;
         let resampler =
             LoopbackResampler::new(loopback_rate, initial_rate, usize::from(DEFAULT_CHANNELS))?;
+        let system_loudness_eq = SystemLoudnessEqualizer::new(
+            initial_rate,
+            usize::from(DEFAULT_CHANNELS),
+            config.system_loudness_eq,
+        );
         Ok(Self {
             backend,
             config,
@@ -133,6 +142,7 @@ impl<B: AudioBackend> DacLockEngine<B> {
             system_is_silent: true,
             primary_resampler,
             resampler,
+            system_loudness_eq,
             mixer: SoftLimiterMixer::default(),
             scratch: ScratchBuffers::new(DEFAULT_SCRATCH_SAMPLES),
         })
@@ -184,8 +194,18 @@ impl<B: AudioBackend> DacLockEngine<B> {
             self.hardware_sample_rate_hz = hw_rate;
             self.primary_resampler = next_primary;
             self.resampler = next_resampler;
+            self.system_loudness_eq.reconfigure(hw_rate, ch);
         }
         Ok(self.signal_path())
+    }
+
+    pub fn set_system_loudness_eq(&mut self, mode: LoudnessEqMode) {
+        self.config.system_loudness_eq = mode;
+        self.system_loudness_eq.set_mode(mode);
+    }
+
+    pub fn system_loudness_eq(&self) -> LoudnessEqMode {
+        self.system_loudness_eq.mode()
     }
 
     pub fn ducking_envelope(&self) -> f64 {
@@ -275,6 +295,7 @@ impl<B: AudioBackend> DacLockEngine<B> {
             self.hardware_sample_rate_hz = hw_rate;
             self.hardware_channels = format.channels;
             self.resampler = next_resampler;
+            self.system_loudness_eq.reconfigure(hw_rate, ch);
         }
         if let Some(primary) = next_primary {
             self.primary_resampler = primary;
@@ -490,6 +511,8 @@ impl<B: AudioBackend> DacLockEngine<B> {
 
         if !active_primary {
             self.operating_mode = OperatingMode::SoftLimitedMixing;
+            self.system_loudness_eq
+                .process_in_place(&mut self.scratch.resampled[..hw_len]);
             self.mixer.apply_system_gain_only(
                 &self.scratch.resampled[..hw_len],
                 &mut self.scratch.mixed[..hw_len],
@@ -518,6 +541,8 @@ impl<B: AudioBackend> DacLockEngine<B> {
         }
 
         self.operating_mode = OperatingMode::SoftLimitedMixing;
+        self.system_loudness_eq
+            .process_in_place(&mut self.scratch.resampled[..hw_len]);
         let hw_rate = self.hardware_sample_rate_hz;
         let hw_ch = usize::from(self.hardware_channels);
         if uses_primary_conversion {
