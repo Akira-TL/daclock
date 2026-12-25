@@ -52,6 +52,7 @@ jobs:
             "Expand-Archive -Force -Path 'dist/vendor-cache/VBCABLE_Driver_Pack45.zip' -DestinationPath 'dist/installer-stage/drivers/vbcable'"
 
           makensis \
+            -INPUTCHARSET UTF8 \
             -DAPP_VERSION="${VERSION}" \
             -DEMBED_VBCABLE="1" \
             -DSTAGE_DIR="$(cygpath -w "$(pwd)/dist/installer-stage")" \
@@ -60,6 +61,7 @@ jobs:
             installer/windows/daclock.nsi
 
           makensis \
+            -INPUTCHARSET UTF8 \
             -DAPP_VERSION="${VERSION}" \
             -DEMBED_VBCABLE="0" \
             -DSTAGE_DIR="$(cygpath -w "$(pwd)/dist/installer-stage")" \
